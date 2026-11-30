@@ -57,6 +57,8 @@ struct WorklistView: View {
                         .help("回到我的工作")
                         .accessibilityLabel("返回我的工作")
                         .keyboardShortcut("[", modifiers: .command)
+                    }, trailing: {
+                        WebWorkbenchHeaderButton()
                     })
                     if let tv = sa.task(id) {
                         TaskCard(view: tv, assign: { assigning = tv })
@@ -133,6 +135,7 @@ struct WorklistView: View {
                         .help("新建任务")
                         .accessibilityLabel("新建任务")
                     }
+                    WebWorkbenchHeaderButton()
                     Button {
                         appModel.openWorklistSettings()
                     } label: {
@@ -1814,25 +1817,135 @@ struct TaskRejectSheet: View {
     @Environment(\.dismiss) private var dismiss
     let request: TaskFeedbackRequest
     @State private var text = ""
+    @State private var selectedOrds: Set<Int> = []
     @State private var error: String?
     @FocusState private var focused: Bool
 
     var body: some View {
         let sa = appModel.superagent
         let tv = sa.task(request.taskID)
+        let candidateItems = Self.candidateItems(in: tv)
+        let defaultOrds = Set(Self.defaultSelectedOrds(for: request, in: tv))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsSelection = candidateItems.count >= 2
+
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
-            Text("打回 A-\(request.taskID) \(tv?.task.title ?? "")").font(Theme.Font.headerTitle).lineLimit(2)
-            Text("说清哪里不对、要改成什么。意见会原样送到原工单的执行终端；没有工单的项会变成一条新的清单项。")
-                .font(.caption).foregroundStyle(Theme.textTertiary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $text).editorBox().frame(minHeight: 120).focused($focused)
-            SheetButtons(error: error, confirm: "打回", enabled: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                         shortcut: KeyboardShortcut(.return, modifiers: .command)) {
-                error = attempt(sa) { sa.rejectTask(request.taskID, text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            Text("打回 A-\(request.taskID) \(tv?.task.title ?? "")")
+                .font(Theme.Font.headerTitle)
+                .lineLimit(2)
+
+            if needsSelection {
+                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("选择要退回重做的清单项（未勾选的项保持已完成，不会重新启动）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer(minLength: 8)
+                        if selectedOrds.count < candidateItems.count {
+                            Button("全选") {
+                                selectedOrds = Set(candidateItems.map(\.ord))
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                        } else if !defaultOrds.isEmpty && defaultOrds.count < candidateItems.count {
+                            Button("仅最新交付") {
+                                selectedOrds = defaultOrds
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(candidateItems) { item in
+                            let isLatestDefault = defaultOrds.contains(item.ord) && defaultOrds.count < candidateItems.count
+                            Toggle(isOn: Binding(
+                                get: { selectedOrds.contains(item.ord) },
+                                set: { on in
+                                    if on { selectedOrds.insert(item.ord) } else { selectedOrds.remove(item.ord) }
+                                }
+                            )) {
+                                HStack(spacing: 6) {
+                                    Text("#\(item.ord)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Theme.textTertiary)
+                                    Text(item.text)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(Theme.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if let tid = item.ticketID {
+                                        Text("工单 #\(tid)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(Theme.textTertiary)
+                                    }
+                                    if isLatestDefault {
+                                        Text("最新交付")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(Theme.Status.attention)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Theme.Status.attention.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                    }
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                        }
+                    }
+                    .padding(10)
+                    .background(Theme.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1))
+                }
+            } else if let only = candidateItems.first {
+                let targetDesc = only.ticketID.map { "工单 #\($0)" } ?? "第 \(only.ord) 项"
+                Text("说清哪里不对、要改成什么。意见将送往\(targetDesc)（第 \(only.ord) 项），未涉及的工单不会被唤醒。")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("说清哪里不对、要改成什么。意见会原样送到目标工单的执行终端；没有工单时会变成一条新的清单项。")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            TextEditor(text: $text)
+                .editorBox()
+                .frame(minHeight: 110)
+                .focused($focused)
+
+            SheetButtons(
+                error: error,
+                confirm: "打回",
+                enabled: !trimmed.isEmpty && (!needsSelection || !selectedOrds.isEmpty),
+                shortcut: KeyboardShortcut(.return, modifiers: .command)
+            ) {
+                let explicitOrds: [Int]? = candidateItems.isEmpty ? nil : selectedOrds.sorted()
+                error = attempt(sa) {
+                    sa.rejectTask(request.taskID, trimmed, itemOrds: explicitOrds)
+                }
                 if error == nil { dismiss() }
             }
         }
         .padding(Theme.Space.xl)
-        .frame(width: 460)
-        .onAppear { focused = true }
+        .frame(width: 500)
+        .onAppear {
+            selectedOrds = defaultOrds
+            focused = true
+        }
+    }
+
+    private static func candidateItems(in tv: TaskView?) -> [Item] {
+        guard let tv else { return [] }
+        let done = tv.items.filter { $0.status == .done }
+        return done.isEmpty ? tv.items : done
+    }
+
+    private static func defaultSelectedOrds(for request: TaskFeedbackRequest, in tv: TaskView?) -> [Int] {
+        if let pre = request.preselectedOrds, !pre.isEmpty { return pre }
+        guard let tv else { return [] }
+        return SuperagentEngine.defaultRejectOrds(items: tv.items, tickets: tv.tickets.map(\.ticket))
     }
 }

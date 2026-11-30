@@ -20,7 +20,7 @@ cd "$ROOT"
 BIN_NAME="Mux"        # SwiftPM executable target (built binary name) — keep as "Mux"
 APP_NAME="TFA"        # user-facing app/bundle name
 BUNDLE_ID="com.tfa.app"
-VERSION="0.25.0"
+VERSION="0.26.0"
 
 # Code signing / notarization (Developer ID). The signing identity is auto-detected from the keychain
 # (the first "Developer ID Application" identity) so no personal name/team is hardcoded in this repo;
@@ -119,6 +119,12 @@ for b in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+# Pre-built Web Workbench SPA assets (served by the built-in WebWorkbenchServer).
+if [[ -d "$ROOT/Resources/web-workbench" ]]; then
+  rm -rf "$APP/Contents/Resources/web-workbench"
+  cp -R "$ROOT/Resources/web-workbench" "$APP/Contents/Resources/web-workbench"
+fi
+
 # --- Code signing ------------------------------------------------------------------------------
 # Prefer the Developer ID identity (stable signature → TCC grants persist, app double-clicks open,
 # notarizable). Fall back to ad-hoc so an open-source clone without the cert still gets a runnable
@@ -128,19 +134,29 @@ if [[ -n "$SIGN_ID" ]] && security find-identity -v -p codesigning 2>/dev/null |
   # Sign any nested bundle that actually CONTAINS Mach-O code (frameworks/plugins). SwiftPM resource
   # bundles (e.g. SwiftTerm's flat Shaders.metal bundle) carry no executable and aren't signable as
   # bundles — they're sealed as resources by the app signature below, so skip them.
+  sign_with_devid() {
+    if codesign --force --options runtime --timestamp "$@" 2>/dev/null; then
+      return 0
+    fi
+    if [[ "${NOTARIZE:-0}" == "1" ]]; then
+      codesign --force --options runtime --timestamp "$@"
+    else
+      echo "    (timestamp service unreachable; signing locally with --timestamp=none)"
+      codesign --force --options runtime --timestamp=none "$@"
+    fi
+  }
   while IFS= read -r -d '' nb; do
     if find "$nb" -type f -exec sh -c 'file -b "$1" | grep -q "Mach-O"' _ {} \; -print -quit | grep -q .; then
-      codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$nb"
+      sign_with_devid --sign "$SIGN_ID" "$nb"
     fi
   done < <(find "$APP/Contents/Resources" -name "*.bundle" -print0)
   # Helper executables are signed on their own (hardened runtime) before the app seals them.
   for helper in MacOS/axis-claude Helpers/tfa; do
     if [[ -f "$APP/Contents/$helper" ]]; then
-      codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/$helper"
+      sign_with_devid --sign "$SIGN_ID" "$APP/Contents/$helper"
     fi
   done
-  codesign --force --options runtime --timestamp \
-    --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP"
+  sign_with_devid --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP"
   codesign --verify --strict --verbose=2 "$APP"
   SIGNED_DEVID=1
 else

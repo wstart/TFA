@@ -106,7 +106,7 @@ extension TFACommand {
             nodeId: nodeID,
             personEmail: spec.email ?? "",
             roles: roles,
-            version: "0.25.0",
+            version: "0.26.0",
             machine: machine
         )
         let response = try registerOrgNode(base: base, body: body)

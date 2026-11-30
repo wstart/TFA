@@ -462,35 +462,105 @@ extension SuperagentEngine {
         }
     }
 
-    /// 打回（§4.1、§5.1）：回到第一个 `doing`；意见送给原工单（有工单的项 → `feedback`），没有工单时新建一个清单项 = 意见。
-    public func rejectTask(_ id: Int64, text: String, by: String = "你") throws {
+    /// 计算默认应被打回重做的清单项序号：当任务名下存在多张分批交付的工单时，默认只定位最近交付（`reportAt` / `updatedAt` / `id` 最大）
+    /// 的那一张工单负责的清单项，避免把前序早已完成的工单全部重开；无可用工单但有已完成项时默认取最后一项。
+    public static func defaultRejectOrds(items: [Item], tickets: [Ticket]) -> [Int] {
+        let validTickets = Dictionary(
+            uniqueKeysWithValues: tickets
+                .filter { $0.reviewOf == nil && $0.status != .stopped }
+                .map { ($0.id, $0) }
+        )
+        let candidateTicketIDs = Set(items.compactMap(\.ticketID)).intersection(validTickets.keys)
+        if let latestTID = candidateTicketIDs.max(by: { lhs, rhs in
+            let lt = validTickets[lhs]!
+            let rt = validTickets[rhs]!
+            let lTime = lt.reportAt ?? lt.updatedAt
+            let rTime = rt.reportAt ?? rt.updatedAt
+            if lTime != rTime { return lTime < rTime }
+            return lt.id < rt.id
+        }) {
+            let matched = items.filter { $0.ticketID == latestTID }.map(\.ord)
+            if !matched.isEmpty { return matched }
+        }
+        if let lastDone = items.last(where: { $0.status == .done }) {
+            return [lastDone.ord]
+        }
+        return items.last.map { [$0.ord] } ?? []
+    }
+
+    /// 打回（§4.1、§5.1）：回到第一个 `doing`；支持通过 `itemOrds` 指定要退回重做的清单项（未传时默认仅定位最近交付工单对应的项，
+    /// 避免误伤同任务内其他已完成的独立工单）；有工单的选中项送原工单 `feedback`，无工单时新建清单项或退回待办。
+    public func rejectTask(_ id: Int64, text: String, itemOrds: [Int]? = nil, by: String = "你") throws {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw SuperagentError("缺少打回意见") }
         try store.transaction {
             var t = try requireTask(id)
             try requireNotCancelled(t)
             let at = now()
+            let items = try store.items(id)
+            let allTickets = try store.tickets(task: id)
+
+            if let explicit = itemOrds {
+                guard !explicit.isEmpty else { throw SuperagentError("请至少选择一项要打回的清单项") }
+                for ord in explicit where !items.contains(where: { $0.ord == ord }) {
+                    throw Self.noItem(t, ord, items.count)
+                }
+            }
+
             if t.status != .open {
                 try reopenTask(&t, by: by, at: at) // 对已完成任务的打回 = 跟进（C-10）
-            } else {
+            } else if itemOrds == nil {
                 guard t.stageKind == .review else { throw SuperagentError("任务 \(t.label) 现在是「\(t.stage)」，只有「待评审」的任务能打回") }
             }
-            let items = try store.items(id)
-            // 有工单的项：意见送给原工单（已结束的会恢复；被停止的不能），项回到工作中（跟进挂钩里做）。
-            let targets = try items.compactMap(\.ticketID).reduce(into: [Int64]()) { list, tid in
+
+            let effectiveOrds: Set<Int> = {
+                if let explicit = itemOrds { return Set(explicit) }
+                return Set(Self.defaultRejectOrds(items: items, tickets: allTickets))
+            }()
+            let selectedItems = items.filter { effectiveOrds.contains($0.ord) }
+
+            // 选中项里有工单的：意见只送给这些工单（已结束的会恢复；被停止的不能），未选中的已完成工单保持完成不动。
+            let targets = try selectedItems.compactMap(\.ticketID).reduce(into: [Int64]()) { list, tid in
                 if !list.contains(tid), let ticket = try store.ticket(tid), ticket.status != .stopped { list.append(tid) }
             }
+
             if targets.isEmpty {
-                let i = Item(id: 0, taskID: id, ord: items.count + 1, text: Self.cut(text, Item.maxText))
-                _ = try store.insertItem(i)
-                try store.log(nil, "rejected", "\(by)打回：\(Self.clip(text, 300))（已作为第 \(i.ord) 项）", at: at, task: id)
+                // 若人显式打回了自己名下已勾掉的无工单项，将其退回待做并追加新要求或记入时间线；纯待评审整单无工单打回则沿用新建清单项契约。
+                let humanSelected = selectedItems.filter { $0.assignee == .you && $0.ticketID == nil && $0.status == .done }
+                if itemOrds != nil, !humanSelected.isEmpty {
+                    for var hi in humanSelected {
+                        hi.status = .todo
+                        hi.doneAt = nil
+                        hi.doneBy = nil
+                        hi.startedAt = at
+                        try store.saveItem(hi)
+                    }
+                    let ordDesc = Self.ordLabel(humanSelected.map(\.ord))
+                    try store.log(nil, "rejected", "\(by)打回：\(Self.clip(text, 300))（\(ordDesc)已退回待你重做）", at: at, task: id)
+                    try backToDoing(&t, reason: "打回\(ordDesc)，回到「\(Self.firstDoing(t.stages).name)」", at: at)
+                } else {
+                    let i = Item(id: 0, taskID: id, ord: items.count + 1, text: Self.cut(text, Item.maxText))
+                    _ = try store.insertItem(i)
+                    try store.log(nil, "rejected", "\(by)打回：\(Self.clip(text, 300))（已作为第 \(i.ord) 项）", at: at, task: id)
+                    try backToDoing(&t, reason: "打回，回到「\(Self.firstDoing(t.stages).name)」", at: at)
+                }
             } else {
-                try store.log(nil, "rejected", "\(by)打回：\(Self.clip(text, 300))（已送给工单 \(targets.map { "#\($0)" }.joined(separator: "、"))）", at: at, task: id)
-            }
-            try backToDoing(&t, reason: "打回，回到「\(Self.firstDoing(t.stages).name)」", at: at)
-            for tid in targets {
-                try feedback(tid, text: "打回：\(text)", by: by)
-                try applyFollowUpToTask(try requireTicket(tid), by: by, at: at, redo: true) // 做完的项退回重做
+                // 若同时勾选了人自己名下已完成的项，也一并退回待做
+                for var hi in selectedItems where hi.assignee == .you && hi.ticketID == nil && hi.status == .done {
+                    hi.status = .todo
+                    hi.doneAt = nil
+                    hi.doneBy = nil
+                    hi.startedAt = at
+                    try store.saveItem(hi)
+                }
+                let agentItemsCount = items.filter { $0.ticketID != nil }.count
+                let scopeNote = selectedItems.count < agentItemsCount ? "\(Self.ordLabel(selectedItems.map(\.ord)))，" : ""
+                try store.log(nil, "rejected", "\(by)打回：\(Self.clip(text, 300))（\(scopeNote)已送给工单 \(targets.map { "#\($0)" }.joined(separator: "、"))）", at: at, task: id)
+                try backToDoing(&t, reason: "打回\(scopeNote.isEmpty ? "" : " " + scopeNote)，回到「\(Self.firstDoing(t.stages).name)」", at: at)
+                for tid in targets {
+                    try feedback(tid, text: "打回：\(text)", by: by)
+                    try applyFollowUpToTask(try requireTicket(tid), by: by, at: at, redo: true, redoItemOrds: effectiveOrds)
+                }
             }
             try orgChanged(id) // 组织任务：阶段 / 清单项上行
         }
@@ -803,13 +873,16 @@ extension SuperagentEngine {
     }
 
     /// 人（或主管）对工单的跟进 / 重试（`feedback` / `attach` / `retry` 在事务里调用）：这张单受阻的项回到工作中（注意事项 D-03）；
-    /// `redo` 只有打回（`rejectTask`）传真：做完的项也退回工作中重做。跟进的是已完成任务的工单 → 任务重新打开（注意事项 C-10）。
-    func applyFollowUpToTask(_ t: Ticket, by: String, at: Double, redo: Bool = false) throws {
+    /// `redo` 只有打回传真：做完的项（若指定 `redoItemOrds` 则仅限其中的项）退回工作中重做。跟进的是已完成任务的工单 → 任务重新打开（注意事项 C-10）。
+    func applyFollowUpToTask(_ t: Ticket, by: String, at: Double, redo: Bool = false, redoItemOrds: Set<Int>? = nil) throws {
         guard let taskID = t.taskID, var task = try store.task(taskID), task.status != .cancelled else { return }
         if task.status != .open { try reopenTask(&task, by: by, at: at) }
         // 待评审时跟进工单 = 要返工：回到进行中，否则它再报 ready 会绕过人的通过直接完成。
         if task.stageKind == .review { try backToDoing(&task, reason: "\(by)跟进了工单 #\(t.id)，回到「\(Self.firstDoing(task.stages).name)」", at: at) }
-        for var i in try store.items(taskID) where i.ticketID == t.id && (i.status == .blocked || (redo && i.status == .done)) {
+        for var i in try store.items(taskID) where i.ticketID == t.id {
+            let shouldReopenBlocked = (i.status == .blocked)
+            let shouldRedoDone = redo && i.status == .done && (redoItemOrds?.contains(i.ord) ?? true)
+            guard shouldReopenBlocked || shouldRedoDone else { continue }
             i.status = .doing
             i.doneAt = nil
             i.doneBy = nil
@@ -836,7 +909,7 @@ extension SuperagentEngine {
         if !items.isEmpty { s += "工单 #\(dev.id) 负责的清单项：\n" + items.map(\.line).joined(separator: "\n") + "\n" }
         s += "工单 #\(dev.id) 的回报：\(dev.reportSummary)\n"
         s += "工作目录：\(dir)" + (dev.branch.isEmpty ? "" : "（分支 \(dev.branch)）") + "\n"
-        s += "对照原文和清单项核对：改动是否完整、相关改动有没有合并、能否构建运行。只读，不改文件。结论第一句写「通过」或「有问题」（写「有问题」将自动退回开发工单返工）。"
+        s += "对照原文和清单项核对：改动是否完整、相关改动有没有合并、能否构建运行。只读，不改文件。结论第一句写「通过」或「有问题」（写「有问题」将自动退回开发工单返工）。后续核对详情请使用精炼 Markdown 列表与 `文件路径` 说明验证依据或具体问题（多行可用 `<<'EOF'` 传入）。"
         var trigger = Trigger(id: try store.nextTriggerID(), source: "review:#\(dev.id)", strength: .explicit, text: s,
                               repo: dir, status: .pending, ticketID: nil, createdAt: at)
         try store.insertTrigger(trigger)
@@ -1368,7 +1441,7 @@ extension SuperagentEngine {
         if !priorContext.isEmpty { s += priorContext + "\n" }
         if !t.scope.isEmpty { s += "目录：\(t.scope)\n" }
         if !knowledgeContext.isEmpty { s += knowledgeContext + "\n" }
-        s += "完成一项就 `tfa report --state progress --item <n> --summary …`；全部完成报 ready。"
+        s += "完成一项就 `tfa report --state progress --item <n> --summary …`；全部完成报 ready。回报与单项摘要统一使用精炼 Markdown（首行 `**核心结论**`，配合 `- ` 要点、`路径/符号` 或表格；多行含反引号推荐省略 `--summary` 用 `<<'EOF'` 传入）。"
         return s
     }
 

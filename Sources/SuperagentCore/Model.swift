@@ -111,6 +111,8 @@ public struct Ticket: Equatable, Sendable, Identifiable {
     /// 自动评审：这张评审工单核对的是哪张开发工单。
     public var reviewOf: Int64? = nil
 
+    public static let maxReportSummary = 32_000
+
     public var isOpen: Bool { status == .open }
 }
 

@@ -259,7 +259,7 @@ public final class SuperagentEngine {
             try markRunning(t)
             let wasPerson = try view(t).stage.needsPerson
             t.reportState = r.state
-            t.reportSummary = String(summary.prefix(2000))
+            t.reportSummary = String(summary.prefix(Ticket.maxReportSummary))
             t.reportPath = r.reportPath?.nilIfEmpty ?? (r.state == .progress ? t.reportPath : nil)
             t.reportAt = at
             // 只有给出结论或提问才算回应了催报；用 progress 敷衍再停下，下次就记「停下未回报」。

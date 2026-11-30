@@ -465,12 +465,20 @@ private struct KnowledgeCardRow: View {
             }
 
             if !e.tldr.isEmpty {
-                Text(e.tldr)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineSpacing(3)
-                    .lineLimit(expanded ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: true)
+                if expanded {
+                    PaperMarkdownView(
+                        text: e.tldr,
+                        style: .compact,
+                        foregroundOverride: Theme.textSecondary
+                    )
+                } else {
+                    Text(MarkdownPlainText.strip(e.tldr))
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineSpacing(3)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if !expanded, let firstPitfall = e.pitfalls.first {
@@ -479,7 +487,7 @@ private struct KnowledgeCardRow: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.Status.attention)
                         .padding(.top, 2)
-                    Text("避坑：\(firstPitfall)")
+                    Text("避坑：\(MarkdownPlainText.strip(firstPitfall))")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
@@ -582,12 +590,7 @@ struct TaskSummaryCard: View {
                 }
 
                 if !e.tldr.isEmpty {
-                    Text(e.tldr)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    PaperMarkdownView(text: e.tldr, style: .body)
                 }
 
                 KnowledgeBodySections(entry: e, derivedTasks: view.derivedTasks)
@@ -641,12 +644,10 @@ private struct KnowledgeBodySections: View {
                     Text("交付要点").font(.caption.weight(.semibold)).foregroundStyle(Theme.textTertiary)
                     ForEach(entry.outcomes, id: \.self) { item in
                         HStack(alignment: .top, spacing: 6) {
-                            Text("•").foregroundStyle(Theme.textTertiary)
-                            Text(item)
-                                .font(.system(size: 13))
-                                .foregroundStyle(Theme.textPrimary)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
+                            Text("•")
+                                .foregroundStyle(Theme.textTertiary)
+                                .padding(.top, 1)
+                            PaperMarkdownView(text: item, style: .compact)
                         }
                     }
                 }
@@ -663,11 +664,7 @@ private struct KnowledgeBodySections: View {
                                 .font(.system(size: 10))
                                 .foregroundStyle(Theme.Status.attention)
                                 .padding(.top, 3)
-                            Text(pit)
-                                .font(.system(size: 13))
-                                .foregroundStyle(Theme.textPrimary)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
+                            PaperMarkdownView(text: pit, style: .compact)
                         }
                     }
                 }
@@ -1031,6 +1028,15 @@ struct ItemSummaryDrawer: View {
                     }
                 }
 
+                if item.status == .done, view.task.status != .cancelled {
+                    Button("打回此项…") {
+                        appModel.taskFeedback = TaskFeedbackRequest(taskID: view.id, preselectedOrds: [item.ord])
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("仅打回第 \(item.ord) 项对应的工单重做，其余已完成清单项保持不变")
+                }
+
                 Button("编辑摘要…", action: editSummary)
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
@@ -1044,12 +1050,7 @@ struct ItemSummaryDrawer: View {
             }
 
             if !summary.isEmpty {
-                Text(summary)
-                    .font(.system(size: 13))
-                    .lineSpacing(4)
-                    .foregroundStyle(Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                PaperMarkdownView(text: summary, style: .compact)
             } else {
                 Text(item.assignee == .you
                      ? "这项由你手动勾选完成，还没有填写备注；可点右上角「编辑摘要…」记录处理结果。"
@@ -1064,12 +1065,11 @@ struct ItemSummaryDrawer: View {
                     Text("评审工单 #\(lastReview.id) 核对结论")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.textTertiary)
-                    Text(lastReview.ticket.reportSummary)
-                        .font(.system(size: 12))
-                        .lineSpacing(3)
-                        .foregroundStyle(Theme.textSecondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    PaperMarkdownView(
+                        text: lastReview.ticket.reportSummary,
+                        style: .compact,
+                        foregroundOverride: Theme.textSecondary
+                    )
                 }
             }
         }
@@ -1100,6 +1100,9 @@ struct ItemSummarySheet: View {
             TextEditor(text: $text)
                 .editorBox()
                 .frame(minHeight: 160)
+            Text("支持 Markdown 格式（列表、`代码`、表格）")
+                .font(.caption)
+                .foregroundStyle(Theme.textTertiary)
             SheetButtons(
                 error: nil,
                 confirm: "保存摘要",
@@ -1217,15 +1220,19 @@ struct TicketArchiveSheet: View {
 
                         VStack(alignment: .leading, spacing: 6) {
                             Text("保存的执行摘要 / 最终回报").font(.caption.weight(.semibold)).foregroundStyle(Theme.textTertiary)
-                            Text(t.reportSummary.isEmpty ? "（该工单未留下文字回报摘要）" : t.reportSummary)
-                                .font(.system(size: 13))
-                                .lineSpacing(4)
-                                .foregroundStyle(t.reportSummary.isEmpty ? Theme.textTertiary : Theme.textPrimary)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
-                                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
-                                .textSelection(.enabled)
+                            Group {
+                                if t.reportSummary.isEmpty {
+                                    Text("（该工单未留下文字回报摘要）")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Theme.textTertiary)
+                                } else {
+                                    PaperMarkdownView(text: t.reportSummary, style: .compact)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
                         }
 
                         if !inputs.isEmpty {

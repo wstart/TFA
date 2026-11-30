@@ -58,7 +58,7 @@ struct TaskCard: View {
                 detailColumn
                 TaskSummaryCard(view: view)
                 checklistColumn
-                TaskRelationTreeCard(view: view, editable: editable)
+                TaskExplorationGraphCard(view: view, editable: editable, assign: assign)
                 diffSection
                 footerSection
             }
@@ -667,7 +667,7 @@ private struct ItemRow: View {
                     .help(item.text)
                     .fixedSize(horizontal: false, vertical: true)
                 if !expanded, !summary.isEmpty {
-                    Text(summary.replacingOccurrences(of: "\n", with: " "))
+                    Text(MarkdownPlainText.strip(summary))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.textTertiary)
                         .lineLimit(1)
@@ -680,6 +680,26 @@ private struct ItemRow: View {
                 if handback == nil {
                     AssigneeChip(assignee: item.assignee)
                     if let id = item.ticketID {
+                        if let rp = view.ticket(id)?.ticket.reportPath,
+                           !rp.isEmpty,
+                           FileManager.default.fileExists(atPath: rp) {
+                            Button {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: rp))
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.up.right.square").font(.system(size: 9.5))
+                                    Text("报告").font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .frame(height: 22)
+                                .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .help("打开第 \(item.ord) 项产出的完整离线报告：\(rp)")
+                            .accessibilityLabel("打开第 \(item.ord) 项报告")
+                        }
                         Button("#\(id)") { appModel.goToTicket(id) }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, design: .monospaced))
@@ -755,6 +775,11 @@ private struct ItemRow: View {
                 Button(expanded ? "收起本项摘要" : "查看本项摘要", action: toggleExpand)
             }
             Button("编辑本项摘要…", action: editSummary)
+            if status == .done, view.task.status != .cancelled {
+                Button("打回此项…") {
+                    appModel.taskFeedback = TaskFeedbackRequest(taskID: view.id, preselectedOrds: [item.ord])
+                }
+            }
             if editable {
                 Divider()
                 if status != .done, item.assignee.role != nil, handback == nil {
@@ -859,31 +884,28 @@ private struct TimelineDot: View {
 
 // MARK: - 长文（原文 / 结果）
 
-/// 「请求原文」「结果」：超过 4 行（或 180 字）默认紧凑收起，保证首屏同时看到原文与下方清单，点「展开全部」查看全文。
+/// 「请求原文」「结果」：超过 4 行（或 180 字）默认紧凑收起，保证首屏同时看到原文与下方清单，点「展开全部」查看完整纸面 Markdown。
 private struct LongText: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let label: String
     let text: String
-    @State private var expanded = false
-
-    private var long: Bool { text.count > 180 || text.filter { $0 == "\n" }.count > 3 }
 
     var body: some View {
-        if !text.isEmpty {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                ((label.isEmpty ? Text("") : Text("\(label)：").foregroundStyle(Theme.textTertiary)) + Text(text))
-                    .font(.system(size: 14)).lineSpacing(4).foregroundStyle(Theme.textPrimary)
-                    .lineLimit(long && !expanded ? 4 : nil)
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if long {
-                    Button(expanded ? "收起 ▴" : "展开全部 ▾") {
-                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
-                            expanded.toggle()
-                        }
-                    }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.textTertiary)
-                        .accessibilityLabel(expanded ? "收起\(label)" : "展开\(label)全文")
+                if !label.isEmpty {
+                    Text("\(label)：")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textTertiary)
                 }
+                CollapsibleMarkdownView(
+                    text: trimmed,
+                    style: .body,
+                    previewLineLimit: 4,
+                    expandCharThreshold: 180,
+                    expandLineThreshold: 4,
+                    accessibilityContext: label
+                )
             }
         }
     }

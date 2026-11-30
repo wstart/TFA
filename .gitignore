@@ -17,3 +17,4 @@ docs/.tmp/
 # targets ONLY when Tests/ exists (FileManager check), so a fresh clone still builds fine.
 /Tests/
 .gstack/
+web-workbench/node_modules/

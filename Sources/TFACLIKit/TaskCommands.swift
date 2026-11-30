@@ -178,14 +178,23 @@ extension TFACommand {
 
     private static func taskReject(_ args: ArraySlice<String>, _ c: Context) throws -> Outcome {
         let cmd = "task reject"
-        let a = try parse(args, cmd, values: ["reason"])
+        let a = try parse(args, cmd, values: ["reason", "item"], flags: ["all"])
         let id = try taskID(onePositional(a, cmd, "任务号"), cmd)
         try c.requirePerson(cmd)
         guard let reason = a.value("reason") ?? c.piped() else { throw CLIError.usage("缺少 --reason（打回意见；也可从 stdin 传入）", command: cmd) }
         let engine = try c.engine()
         let task = try requireTask(engine, id)
-        try engine.rejectTask(id, text: reason, by: "你")
-        return Outcome(out: "已打回 \(task.label)「\(task.title)」：回到进行中，意见已送给原工单（没有工单的成为新清单项）。\n", changed: true)
+        let selectedOrds: [Int]?
+        if a.flags.contains("all") {
+            let allItems = try engine.store.items(id)
+            selectedOrds = allItems.isEmpty ? nil : allItems.map(\.ord)
+        } else if a.values["item"] != nil {
+            selectedOrds = try ords(a, cmd)
+        } else {
+            selectedOrds = nil
+        }
+        try engine.rejectTask(id, text: reason, itemOrds: selectedOrds, by: "你")
+        return Outcome(out: "已打回 \(task.label)「\(task.title)」：回到进行中，意见已送给目标工单（没有工单的成为新清单项）。\n", changed: true)
     }
 
     private static func taskCancel(_ args: ArraySlice<String>, _ c: Context) throws -> Outcome {

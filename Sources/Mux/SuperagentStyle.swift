@@ -62,10 +62,14 @@ struct TicketFeedbackRequest: Identifiable, Equatable {
     var id: String { "\(ticketID)-\(kind.rawValue)" }
 }
 
-/// 任务层的跟进：打回任务（意见送给原工单，没有工单时成为新清单项）。
+/// 任务层的跟进：打回任务（支持预选指定清单项，默认仅勾选最近交付工单对应的项）。
 struct TaskFeedbackRequest: Identifiable, Equatable {
     let taskID: Int64
-    var id: Int64 { taskID }
+    var preselectedOrds: [Int]? = nil
+    var id: String {
+        let suffix = preselectedOrds?.map(String.init).joined(separator: ",") ?? "default"
+        return "\(taskID)-\(suffix)"
+    }
 }
 
 extension StageKind {
@@ -146,13 +150,16 @@ extension TaskView {
         guard let need = needsYou.first else { return nil }
         let t = ticket(needing: need)
         let who = t.map { "工单 #\($0.id)" } ?? ""
-        func report(_ summary: String, or fallback: String) -> String { "\(who) 回报：" + (summary.isEmpty ? fallback : summary) }
+        func report(_ summary: String, or fallback: String) -> String {
+            let clean = MarkdownPlainText.strip(summary)
+            return "\(who) 回报：" + (clean.isEmpty ? fallback : clean)
+        }
         switch need {
-        case .answer: return (need.label, t?.ticket.attention.map { "\(who) 问：\($0)" } ?? "")
+        case .answer: return (need.label, t?.ticket.attention.map { "\(who) 问：\(MarkdownPlainText.strip($0))" } ?? "")
         case .review:
             if let s = reviewSummary, !s.isEmpty {
                 let reviewer = tickets.last { $0.ticket.reviewOf != nil && $0.ticket.status == .done }
-                return (need.label, (reviewer.map { "工单 #\($0.id) 回报：" } ?? "评审回报：") + s)
+                return (need.label, (reviewer.map { "工单 #\($0.id) 回报：" } ?? "评审回报：") + MarkdownPlainText.strip(s))
             }
             if let t { return (need.label, report(t.ticket.reportSummary, or: "已就绪")) }
             return (need.label, "清单项都完成了，等你完成任务或打回")
