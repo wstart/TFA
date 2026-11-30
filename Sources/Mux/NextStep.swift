@@ -62,7 +62,7 @@ struct NextStep: Equatable {
         let t = v.task
         switch t.status {
         case .done:
-            let first = t.resultSummary.split(separator: "\n").first.map(String.init) ?? ""
+            let first = MarkdownPlainText.strip(t.resultSummary.split(separator: "\n").first.map(String.init) ?? "")
             return NextStep(tone: .quiet, eyebrow: "已完成", title: first.isEmpty ? "这件事做完了" : first, body: "")
         case .cancelled: return NextStep(tone: .quiet, eyebrow: "已取消", title: "任务已取消", body: "")
         case .dropped: return NextStep(tone: .quiet, eyebrow: "已放弃", title: "任务已放弃", body: "")
@@ -182,7 +182,7 @@ struct NextStep: Equatable {
         return QuickAssign(target: target.id, ords: ords, role: role, needsDirectory: needsDirectory, directory: directory)
     }
 
-    /// 折叠态预览清洗：将连续空行合并为单个换行，避免空行白白占掉折叠预览行数；同时返回是否需要显示「展开完整内容」按钮。
+    /// 折叠态预览清洗：将连续空行合并为单个换行并剥离 Markdown 语法噪点，避免星号/空行占掉折叠预览行数；同时返回是否需要显示「展开完整内容」按钮。
     static func previewBody(_ raw: String, maxPreviewLines: Int = 4, maxPreviewChars: Int = 150) -> (preview: String, canExpand: Bool) {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -191,9 +191,10 @@ struct NextStep: Equatable {
         guard !normalized.isEmpty else { return ("", false) }
         let rawLines = normalized.components(separatedBy: "\n")
         let nonBlankLines = rawLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let preview = nonBlankLines.joined(separator: "\n")
+        let preview = MarkdownPlainText.stripMultiline(normalized, keepListBullets: true)
+        let previewNonBlank = preview.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let collapsedBlankLines = nonBlankLines.count < rawLines.count
-        let newlineCount = max(0, nonBlankLines.count - 1)
+        let newlineCount = max(0, max(nonBlankLines.count, previewNonBlank.count) - 1)
         let canExpand = newlineCount >= maxPreviewLines
             || normalized.count > maxPreviewChars
             || (collapsedBlankLines && normalized.count > 80)
@@ -304,14 +305,13 @@ struct NextStepBanner: View {
             Text(step.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(BannerInk.titleText)
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if !step.body.isEmpty {
-                if isExpanded {
-                    Text(step.body)
-                        .font(.system(size: 13))
-                        .foregroundStyle(BannerInk.bodyText)
-                        .lineLimit(nil)
-                        .lineSpacing(3.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                if isExpanded || (!canExpand && PaperMarkdownParser.containsMarkdownSyntax(step.body)) {
+                    PaperMarkdownView(
+                        text: step.body,
+                        style: .compact,
+                        onDarkBanner: true,
+                        foregroundOverride: BannerInk.bodyText
+                    )
                 } else {
                     Text(preview)
                         .font(.system(size: 13))
@@ -323,7 +323,20 @@ struct NextStepBanner: View {
                         .help(step.body)
                 }
             }
-            if canExpand || relevantTicketID != nil {
+            let existingReportPath: String? = {
+                if let tid = relevantTicketID,
+                   let rp = view.ticket(tid)?.ticket.reportPath,
+                   !rp.isEmpty,
+                   FileManager.default.fileExists(atPath: rp) {
+                    return rp
+                }
+                if let rp = view.tickets.last(where: { $0.ticket.reviewOf == nil && !($0.ticket.reportPath ?? "").isEmpty })?.ticket.reportPath,
+                   FileManager.default.fileExists(atPath: rp) {
+                    return rp
+                }
+                return nil
+            }()
+            if canExpand || relevantTicketID != nil || existingReportPath != nil {
                 HStack(spacing: 14) {
                     if canExpand {
                         Button {
@@ -336,6 +349,23 @@ struct NextStepBanner: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(isExpanded ? "收起内容" : "展开完整内容")
+                    }
+                    if let rp = existingReportPath {
+                        Button {
+                            NSWorkspace.shared.open(URL(fileURLWithPath: rp))
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 10.5))
+                                Text("打开完整报告")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(BannerInk.amberText)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开离线报告文件：\(rp)")
+                        .accessibilityLabel("打开完整报告")
                     }
                     if let tid = relevantTicketID {
                         Button {
@@ -430,15 +460,19 @@ struct NextStepBanner: View {
                     .lineLimit(isExpanded ? nil : 1).textSelection(.enabled)
                 if !step.body.isEmpty {
                     if isExpanded {
-                        Text(step.body)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textSecondary)
-                            .lineLimit(nil)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        PaperMarkdownView(
+                            text: step.body,
+                            style: .compact,
+                            foregroundOverride: Theme.textSecondary
+                        )
+                    } else if !canExpandQuiet && PaperMarkdownParser.containsMarkdownSyntax(step.body) {
+                        PaperMarkdownView(
+                            text: step.body,
+                            style: .compact,
+                            foregroundOverride: Theme.textTertiary
+                        )
                     } else {
-                        Text(NextStep.previewBody(step.body).preview.replacingOccurrences(of: "\n", with: " "))
+                        Text(MarkdownPlainText.strip(step.body))
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.textTertiary)
                             .lineLimit(1)

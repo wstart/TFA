@@ -342,7 +342,20 @@ public enum TFACommand {
         guard let state = ReportState(rawValue: raw) else {
             throw CLIError.usage("--state 只能是 progress|ready|blocked|failed|dropped：\(raw)", command: cmd)
         }
-        guard let summary = a.value("summary") else { throw CLIError.usage("缺少 --summary（一句话结果）", command: cmd) }
+        guard let rawSummary = a.value("summary") ?? c.piped(),
+              !rawSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CLIError.usage("缺少 --summary（摘要结果；多行 Markdown 也可省略 --summary 用 <<'EOF' 从标准输入传入）", command: cmd)
+        }
+        let summary: String
+        if a.value("summary") != nil {
+            summary = rawSummary
+        } else if rawSummary.hasSuffix("\r\n") {
+            summary = String(rawSummary.dropLast(2))
+        } else if rawSummary.hasSuffix("\n") {
+            summary = String(rawSummary.dropLast())
+        } else {
+            summary = rawSummary
+        }
         // 工作清单：勾掉任务里的第 n 项（`Item.ord`）；项不归这张工单时由引擎报错（注意事项 D-01）。
         let item = try a.value("item").map { v -> Int in
             guard let n = Int(v), n > 0 else { throw CLIError.usage("--item 要写清单项序号（整数，从 1 起）：\(v)", command: cmd) }
@@ -560,8 +573,8 @@ public enum TFACommand {
         Entry(command: "read", usage: "tfa read", about: "读本工单（同 tfa read ticket）：开工前先读；所属任务和你负责的清单项也在这里", worker: true),
         Entry(command: "ack", usage: "tfa ack \"<在改什么，预期结果>\"", about: "开始实质工作前确认一次", worker: true),
         Entry(command: "report",
-              usage: "tfa report --state progress|ready|blocked|failed|dropped --summary 摘要 [--ask 一个问题] [--report 文件] [--item n]",
-              about: "结构化回报；要人决定就加 --ask（ready / dropped 不能带）。属于任务的工单做完一项可加 --item n 勾掉第 n 项（可选），ready 勾掉全部",
+              usage: "tfa report --state progress|ready|blocked|failed|dropped [--summary 摘要] [--ask 一个问题] [--report 文件] [--item n]",
+              about: "结构化回报（支持精炼 GFM Markdown；多行或含反引号可省略 --summary 用 <<'EOF' 从 stdin 传入）；要人决定就加 --ask（ready / dropped 不能带）。属于任务的工单做完一项可加 --item n 勾掉第 n 项（可选），ready 勾掉全部",
               worker: true),
         Entry(command: "handback", usage: "tfa handback --reason 原因 [--request 原文] [--item n]",
               about: "退回超出本工单范围、要先由别人做的请求：属于任务的工单退成新任务等人分配，你的第 n 项（只剩一项没完成时可省略）停下等它，新任务完成后自动勾掉；没有剩下的项时本工单结束。不属于任务的工单成为主管的新候选",
@@ -590,7 +603,7 @@ public enum TFACommand {
             s += (s.isEmpty ? "" : "\n") + "执行者（工单号取 --ticket N，否则 $TFA_TICKET；常驻角色的终端里写 --ticket N。任务只看 tfa read ticket 里自己负责的清单项，tfa task … 一律不给执行终端用）：\n" + section(worker)
         }
         if command.isEmpty {
-            s += "\n长文本用 --flag 值 或 --flag=值；省略 --request 时从 stdin 读（可用 heredoc）。工单号写 12 或 \"#12\"，任务号写 A-12 或 12。\n"
+            s += "\n长文本用 --flag 值 或 --flag=值；省略 --request / --summary 时从 stdin 读（可用 heredoc）。工单号写 12 或 \"#12\"，任务号写 A-12 或 12。\n"
             s += "出错退出码 1，用法错误退出码 2。\n"
         }
         return s

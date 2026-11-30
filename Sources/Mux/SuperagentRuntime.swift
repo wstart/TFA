@@ -424,9 +424,9 @@ final class SuperagentRuntime {
             }
         }
     }
-    /// 打回任务：意见送到了哪些工单，它们排队的输入就是这次打回（清单行显示「已发送 / 已送达」直到执行者回应）。
-    func rejectTask(_ id: Int64, _ text: String) {
-        guard act({ try $0.rejectTask(id, text: text) }) else { return }
+    /// 打回任务：意见只送到目标清单项对应的工单（未传 `itemOrds` 时默认仅定位最近交付工单），未勾选的已完成工单保持不动。
+    func rejectTask(_ id: Int64, _ text: String, itemOrds: [Int]? = nil) {
+        guard act({ try $0.rejectTask(id, text: text, itemOrds: itemOrds) }) else { return }
         let at = clock()
         for t in task(id)?.tickets ?? [] where t.ticket.isOpen && t.pendingInputs > 0 { followUps[t.id] = at }
         noteEcho(id, "已打回")
@@ -437,6 +437,11 @@ final class SuperagentRuntime {
     func deleteWorkflow(_ id: String) { act { try $0.deleteWorkflow(id) } }
     /// 任务的活动时间线（打开任务卡时读，上限 80 条；注意事项 F-17）。
     func taskEvents(_ id: Int64) -> [TimelineEvent] { (try? engine?.store.events(taskID: id, limit: 80)) ?? [] }
+    /// 任务的实时因果探索图谱（包含内部生命周期节点、跨任务只读溯源与自动 Cold-Digest 冷分支摘要）。
+    func taskExplorationGraph(_ id: Int64) -> TaskExplorationGraph? {
+        guard let engine else { return nil }
+        return try? engine.taskExplorationGraph(for: id)
+    }
 
     /// 最近一次操作的错误（界面弹出后清掉）。
     var actionError: String?

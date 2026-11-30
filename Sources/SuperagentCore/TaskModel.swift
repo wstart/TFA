@@ -202,7 +202,7 @@ public struct Item: Equatable, Sendable, Identifiable {
     }
 
     public static let maxText = 200
-    public static let maxSummary = 4000
+    public static let maxSummary = 32_000
 
     /// 清单项的一行文字，三处同源（CLI、执行者的请求文本、界面；注意事项 E-04）：`3. 改为分段加锁，跑回归 ✓`。
     public var line: String {

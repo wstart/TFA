@@ -106,7 +106,14 @@ public enum SuperagentPrompts {
         s += "- 长命令放后台或设超时，不反复轮询；需要它的结果时，等它结束再报 ready。\n"
         s += "- `tfa read ticket` 显示「授权：inferred」的工单是按规则接的，授权更窄：只做那一行里标为 match 的规则范围内、被接受的那个局部改动；方向不明或会改变行为、接口时回报 dropped，不扩大范围。\n"
 
-        s += "\n## 回报\n`tfa report \(t)--state <状态> --summary \"…\" [--ask \"一个具体问题\"] [--report PATH]`（summary 和 ask 必须作为参数值给出，引号里可以换行）\n"
+        s += "\n## 回报\n`tfa report \(t)--state <状态> [--summary \"…\"] [--ask \"一个具体问题\"] [--report PATH]`（`--summary` 可直接给参数值，也可省略并用 `<<'EOF'` 从标准输入传入；`--ask` 必须作为参数值给出）\n"
+        s += """
+        - **Markdown 格式规范（TFA 界面直接按 Markdown 渲染）**：
+          1. `--summary` 必须使用结构清晰的精炼 **GitHub Flavored Markdown (GFM)**：首行直接写核心结论（可用 `**加粗**` 突出结论，禁寒暄套话）；
+          2. 下方按需用无序/有序列表（`- ` / `1. `）、行内代码（`` `文件路径` `` / `` `函数或类名` `` / `` `命令` ``）、对比表（`| 项 | 说明 |`）或短代码块（` ``` `）交代改动要点、验证结果与风险；
+          3. 摘要含多行、反引号 `` ` `` 或引号时，推荐省略 `--summary` 改用单引号 heredoc 从标准输入原样传入（防止 Bash 把反引号当命令执行）：`tfa report \(t)--state ready <<'EOF'`（下一行写 Markdown，末行 `EOF`）；单项完成同理可用 `tfa report \(t)--state progress --item <n> <<'EOF'`。
+
+        """
         if r.review {
             s += r.edits
                 ? "- ready：已实现、相关检查真的跑过、自查过、已提交。summary 先写人能看到的结果，再写改动、实际跑过的测试、风险、分支名。\n"

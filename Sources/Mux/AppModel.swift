@@ -324,6 +324,7 @@ final class AppModel {
         loadGroups()
         loadTunnels()
         loadCloudflaredTunnels()
+        webWorkbench.attach(appModel: self)
         tunnelRunner.passwordFor = { [weak self] (id: UUID) in self?.hostPasswords["tunnel:\(id.uuidString)"] }
         loadHosts()
         loadEnvironments()
@@ -363,6 +364,9 @@ final class AppModel {
     /// In-memory password per ssh host (`user@host`), so "+ new terminal" and reconnects on a remote
     /// host don't re-prompt. Combined with ssh ControlMaster, only the FIRST connection authenticates.
     @ObservationIgnored private var hostPasswords: [String: String] = [:]
+    /// Persistence sink for the aggregated secret map (hosts + tunnels + Web Workbench secrets).
+    /// Overridable in unit tests so test runs never touch the user's real Keychain or encrypted backup.
+    @ObservationIgnored var persistHostPasswords: ([String: String]) -> Void = SSHPasswordStore.persist
 
     /// New terminal on the CURRENTLY-SELECTED host (rebuild.md #2): local → a fresh local session;
     /// ssh → a fresh session on that host (reusing the host's authenticated ssh master).
@@ -1274,26 +1278,39 @@ final class AppModel {
 
     /// Restore persisted ssh hosts + their Keychain passwords (called at launch).
     func loadHosts() {
-        guard let data = UserDefaults.standard.data(forKey: Self.knownHostsKey),
-              let ssh = try? JSONDecoder().decode([HostTarget].self, from: data) else { return }
-        knownHosts = [.local] + ssh // host menu is ready immediately (UserDefaults only)
+        let ssh: [HostTarget]
+        if let data = UserDefaults.standard.data(forKey: Self.knownHostsKey),
+           let decoded = try? JSONDecoder().decode([HostTarget].self, from: data) {
+            ssh = decoded
+            knownHosts = [.local] + ssh // host menu is ready immediately (UserDefaults only)
+        } else {
+            ssh = []
+        }
         // Keychain read is OFF the main thread: on a re-signed / reinstalled app `SecItemCopyMatching`
-        // can pop a modal ACL prompt that would FREEZE the first frame. Passwords aren't needed until
-        // you actually connect to an ssh host, so load them in the background and assign back on main.
+        // can pop a modal ACL prompt that would FREEZE the first frame. Passwords & Web Workbench
+        // secrets load in the background and assign back on main.
         let sshHosts = ssh
         Task { @MainActor in
             let kc = await Task.detached(priority: .utility) { SSHPasswordStore.loadKeychain() }.value
             if let map = kc, !map.isEmpty {
-                self.hostPasswords = map
-            } else if kc != nil {
+                for (k, v) in map where self.hostPasswords[k] == nil {
+                    self.hostPasswords[k] = v
+                }
+            } else if kc != nil, !sshHosts.isEmpty {
                 let hosts = sshHosts.compactMap { (t: HostTarget) -> String? in if case .ssh(let h, _) = t { return h }; return nil }
                 let legacy = await Task.detached(priority: .utility) { SSHPasswordStore.migrateLegacy(hosts: hosts) }.value
-                if !legacy.isEmpty { self.hostPasswords = legacy; SSHPasswordStore.persist(legacy) }
-            } else {
+                if !legacy.isEmpty {
+                    for (k, v) in legacy where self.hostPasswords[k] == nil {
+                        self.hostPasswords[k] = v
+                    }
+                    self.persistHostPasswords(self.hostPasswords)
+                }
+            } else if kc == nil {
                 let backup = await Task.detached(priority: .utility) { SSHPasswordStore.loadBackup() }.value
                 if let backup, !backup.isEmpty { self.pendingBackup = backup; self.keychainRecoveryNeeded = true }
             }
             self.autoStartTunnels() // passwords are loaded now → bring up enabled tunnels
+            self.webWorkbench.reloadSecretsFromHostStore(autoStartIfConfigured: true)
         }
     }
 
@@ -1326,7 +1343,7 @@ final class AppModel {
     private func setTunnelPassword(_ id: UUID, _ password: String) {
         if password.isEmpty { hostPasswords[tunnelPasswordKey(id)] = nil }
         else { hostPasswords[tunnelPasswordKey(id)] = password }
-        SSHPasswordStore.persist(hostPasswords) // whole aggregated map (hosts + tunnels)
+        persistHostPasswords(hostPasswords) // whole aggregated map (hosts + tunnels)
     }
 
     /// Create + (since new tunnels default enabled) immediately start a tunnel.
@@ -1337,6 +1354,7 @@ final class AppModel {
                           enabled: true, gatewayPorts: gatewayPorts)
         setTunnelPassword(t.id, password)
         sshTunnels.append(t)
+        ensureWebWorkbenchRunningForTunnelIfNeeded(t)
         if t.enabled { tunnelRunner.start(t) }
     }
 
@@ -1345,6 +1363,7 @@ final class AppModel {
         guard let i = sshTunnels.firstIndex(where: { $0.id == t.id }) else { return }
         sshTunnels[i] = t
         if let pw = password { setTunnelPassword(t.id, pw) }
+        ensureWebWorkbenchRunningForTunnelIfNeeded(t)
         if t.enabled { tunnelRunner.restart(t) } else { tunnelRunner.stop(t.id) }
     }
 
@@ -1358,7 +1377,94 @@ final class AppModel {
     func setTunnelEnabled(_ t: SSHTunnel, _ on: Bool) {
         guard let i = sshTunnels.firstIndex(where: { $0.id == t.id }) else { return }
         sshTunnels[i].enabled = on
+        ensureWebWorkbenchRunningForTunnelIfNeeded(sshTunnels[i])
         if on { tunnelRunner.start(sshTunnels[i]) } else { tunnelRunner.stop(t.id) }
+    }
+
+    /// 若某条已启用的 SSH 反向隧道指向内置工作台端口且本地服务尚未启动，则自动拉起本地工作台避免 Connection refused。
+    private func ensureWebWorkbenchRunningForTunnelIfNeeded(_ t: SSHTunnel) {
+        guard t.enabled, !webWorkbench.isRunning else { return }
+        if t.localPort == webWorkbench.preferredPort || (webWorkbench.localPort > 0 && t.localPort == webWorkbench.localPort) {
+            webWorkbench.start()
+        }
+    }
+
+    /// 已保存的远程 SSH 服务器端点（去重汇总现有 SSH 反向隧道与终端 SSH 主机），供新建转发时一键复用。
+    struct SavedSSHEndpoint: Identifiable, Equatable {
+        var id: String
+        var label: String
+        var serverIP: String
+        var account: String
+        var loginPort: Int
+        var password: String
+    }
+
+    var savedSSHEndpoints: [SavedSSHEndpoint] {
+        var list: [SavedSSHEndpoint] = []
+        var indexByKey: [String: Int] = [:]
+
+        func upsert(serverIP rawIP: String, account rawAcc: String, loginPort: Int, password: String) {
+            let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            let acc = rawAcc.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ip.isEmpty, !acc.isEmpty, (1...65535).contains(loginPort) else { return }
+            let key = "\(acc.lowercased())@\(ip.lowercased()):\(loginPort)"
+            if let existingIdx = indexByKey[key] {
+                if list[existingIdx].password.isEmpty && !password.isEmpty {
+                    list[existingIdx].password = password
+                }
+                return
+            }
+            let portSuffix = loginPort == 22 ? "" : ":\(loginPort)"
+            let item = SavedSSHEndpoint(
+                id: key,
+                label: "\(acc)@\(ip)\(portSuffix)",
+                serverIP: ip,
+                account: acc,
+                loginPort: loginPort,
+                password: password
+            )
+            indexByKey[key] = list.count
+            list.append(item)
+        }
+
+        for t in sshTunnels {
+            upsert(serverIP: t.serverIP, account: t.account, loginPort: t.loginPort, password: tunnelPassword(t))
+        }
+
+        for host in knownHosts {
+            guard case .ssh(let dest, let args) = host else { continue }
+            let trimmed = dest.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let account: String
+            let serverIP: String
+            if let at = trimmed.lastIndex(of: "@") {
+                account = String(trimmed[..<at])
+                serverIP = String(trimmed[trimmed.index(after: at)...])
+            } else {
+                account = NSUserName()
+                serverIP = trimmed
+            }
+            let loginPort = Self.parseSSHPort(from: args) ?? 22
+            upsert(serverIP: serverIP, account: account, loginPort: loginPort, password: hostPasswords[dest] ?? "")
+        }
+
+        return list
+    }
+
+    private static func parseSSHPort(from args: [String]) -> Int? {
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "-p", i + 1 < args.count, let port = Int(args[i + 1]), (1...65535).contains(port) {
+                return port
+            }
+            if arg.hasPrefix("-p"), arg.count > 2,
+               let port = Int(arg.dropFirst(2)), (1...65535).contains(port) {
+                return port
+            }
+            i += 1
+        }
+        return nil
     }
 
     /// Launch-time: bring up every tunnel whose switch was left on. Called after Keychain passwords
@@ -1415,6 +1521,22 @@ final class AppModel {
         if on { cloudflaredRunner.start(cloudflaredTunnels[i]) } else { cloudflaredRunner.stop(t.id) }
     }
 
+    // MARK: - 内置远程 Web 工作台
+
+    /// 「我的工作」内置远程 Web 工作台（本地 127.0.0.1 HTTP 服务 + 独立 cloudflared 快速隧道 + TOTP 2FA）。
+    let webWorkbench = WebWorkbenchController()
+
+    /// 读取存入聚合密钥库（单条 Keychain + 加密备份）的远程工作台密钥 JSON。
+    func webWorkbenchSecretsJSON() -> String? {
+        hostPasswords[WebWorkbenchController.secretsStorageKey]
+    }
+
+    /// 持久化远程工作台密钥 JSON，复用 `SSHPasswordStore` 避免增加新的钥匙串授权项。
+    func saveWebWorkbenchSecretsJSON(_ json: String) {
+        hostPasswords[WebWorkbenchController.secretsStorageKey] = json
+        persistHostPasswords(hostPasswords)
+    }
+
     /// Set when the Keychain read failed but an encrypted local backup is available — drives a
     /// one-shot recovery prompt (RootView) offering to restore saved ssh passwords from the backup.
     var keychainRecoveryNeeded = false
@@ -1426,10 +1548,16 @@ final class AppModel {
     /// Restore ssh passwords from the encrypted backup and write them back to BOTH stores (so the
     /// Keychain item is re-created under the current signature and next launch reads cleanly).
     func recoverPasswordsFromBackup() {
-        if let b = pendingBackup { hostPasswords = b; SSHPasswordStore.persist(hostPasswords) }
+        if let b = pendingBackup {
+            for (k, v) in b where hostPasswords[k] == nil {
+                hostPasswords[k] = v
+            }
+            persistHostPasswords(hostPasswords)
+        }
         pendingBackup = nil
         keychainRecoveryNeeded = false
         autoStartTunnels() // passwords just recovered → enabled tunnels can connect now
+        webWorkbench.reloadSecretsFromHostStore(autoStartIfConfigured: true)
     }
 
     func dismissKeychainRecovery() {
@@ -1449,7 +1577,7 @@ final class AppModel {
         guard case .ssh(let h, _) = host else { return }
         knownHosts.removeAll { $0 == host }
         hostPasswords[h] = nil
-        SSHPasswordStore.persist(hostPasswords) // keep A + C in sync
+        persistHostPasswords(hostPasswords) // keep A + C in sync
         if currentHost == host { selectHost(.local) }
     }
 
@@ -1537,7 +1665,7 @@ final class AppModel {
         currentHost = target
         if !password.isEmpty {
             hostPasswords[dest] = password            // remembered for "+" / reconnect
-            SSHPasswordStore.persist(hostPasswords)   // persisted to Keychain (A) + encrypted backup (C)
+            persistHostPasswords(hostPasswords)   // persisted to Keychain (A) + encrypted backup (C)
         }
         open(TmuxConnection(endpoint: .ssh(host: dest, sshArgs: args),
                             sessionName: nextSSHName(host: dest),
@@ -1901,6 +2029,7 @@ final class AppModel {
         snapshotMetadataNow() // freshen the roster (cwd/command) so a clean quit restores accurately
         tunnelRunner.stopAll() // terminate ssh -R children so they don't orphan
         cloudflaredRunner.stopAll() // …and cloudflared children likewise
+        webWorkbench.shutdown() // stop built-in Web Workbench server + its dedicated tunnel
         for conn in connections { conn.disconnect() }
         connections.removeAll()
     }

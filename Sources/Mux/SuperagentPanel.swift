@@ -161,8 +161,7 @@ struct NeedsYouCard: View {
         switch item.stage.needsPerson {
         case .answer:
             if let q = t.attention {
-                Text(q).font(.body).foregroundStyle(Theme.textPrimary)
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                PaperMarkdownView(text: q, style: .body)
             }
         case .delivery:
             if let e = t.deliveryError { clipped(e) }
@@ -172,7 +171,15 @@ struct NeedsYouCard: View {
     }
 
     private func clipped(_ s: String) -> some View {
-        Text(s).font(.callout).foregroundStyle(Theme.textSecondary).lineLimit(3).help(s)
+        CollapsibleMarkdownView(
+            text: s,
+            style: .compact,
+            previewLineLimit: 3,
+            expandCharThreshold: 140,
+            expandLineThreshold: 3,
+            foregroundOverride: Theme.textSecondary,
+            accessibilityContext: "工单详情"
+        )
     }
 
     private func meta(_ t: Ticket) -> some View {
@@ -238,7 +245,7 @@ struct WorkingRow: View {
             StateTag(text: item.stage.label, tint: item.stage.tint).frame(minWidth: 50, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text("#\(t.id) \(t.title)").font(Theme.Font.rowTitle).lineLimit(1)
-                Text(line).font(Theme.Font.rowSubtitle).foregroundStyle(Theme.textSecondary).lineLimit(1).help(line)
+                Text(MarkdownPlainText.strip(line)).font(Theme.Font.rowSubtitle).foregroundStyle(Theme.textSecondary).lineLimit(1).help(line)
             }
             Spacer(minLength: Theme.Space.sm)
             Button("重试") { appModel.superagent.retry(t.id) }
@@ -313,7 +320,7 @@ struct DecisionRow: View {
                 }
                 .font(.caption.monospaced()).foregroundStyle(Theme.textSecondary)
                 if !d.reason.isEmpty {
-                    Text(d.reason).font(.caption).foregroundStyle(Theme.textSecondary).lineLimit(2).help(d.reason)
+                    Text(MarkdownPlainText.strip(d.reason)).font(.caption).foregroundStyle(Theme.textSecondary).lineLimit(2).help(d.reason)
                 }
             }
             Spacer(minLength: Theme.Space.sm)
