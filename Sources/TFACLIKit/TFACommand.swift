@@ -132,6 +132,7 @@ public enum TFACommand {
         case "ack": return try ack(rest, c)
         case "report": return try report(rest, c)
         case "handback": return try handback(rest, c)
+        case "in": return try inputPipe(rest, c)
         case "task": return try task(rest, c)
         case "kb": return try kb(rest, c)
         case "org": return try org(rest, c)
@@ -516,6 +517,10 @@ public enum TFACommand {
         Entry(command: "eval decide",
               usage: "tfa eval decide --trigger tN --version V --rule id=match|no_match|requires_design_decision [--rule …] --decision accept|ignore [--title T] --reason 原因",
               about: "研判推断出的候选：每条启用的规则判断一次；方向不明确就 requires_design_decision 并 ignore。通过后 TFA 自己建任务（自动接单）或只记「本会接单」（只观察），不用再 accept", worker: false),
+        Entry(command: "in",
+              usage: "tfa in [<一句话标题或说明>...] [--title T] [--scope 目录] [--file 路径]... [--item 清单项]... [--relate A-12,K-3] [--attach <#工单号 或 A-任务号>] [--to 角色] [--auto] [--priority 高|中|低]",
+              about: "外部 Unix 管道直通「我的工作」或已有工单：保留多行换行与代码块，超长 stdin 自动落盘 ~/.tfa/inbox/；--attach 无损补充给工单/任务，--auto 智能派单",
+              worker: false),
         Entry(command: "task add",
               usage: "tfa task add --title T [--request 原文] [--scope 目录] [--item 一项]... [--items -] [--suggest 1=助理,2=开发] [--assign-all 角色] [--priority 高|中|低] [--due YYYY-MM-DD] [--dep A-11] [--relate A-12,K-3] [--note 备注]",
               about: "把新工作加进人的清单，不建工单。原文可从 stdin 传入；--item 写可验证的结果（2–5 条），--items - 从 stdin 一行一项；--suggest 给每项建议的角色（只是默认值）；--relate 关联历史已完成任务或经验卡供执行者参考；人明确说直接让 Agent 做才 --assign-all",

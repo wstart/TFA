@@ -44,6 +44,21 @@ final class AppModel {
         case knowledge
     }
 
+    /// 左侧「我的工作」主导航聚焦分区：收件箱（需要你）/ 全部推进中（默认）/ 已完成归档。
+    enum WorklistNavFocus: String, CaseIterable, Hashable {
+        case inbox
+        case active
+        case done
+
+        var title: String {
+            switch self {
+            case .inbox: return "需要你"
+            case .active: return "全部工作"
+            case .done: return "已完成"
+            }
+        }
+    }
+
     struct NewTaskSeed: Identifiable, Equatable {
         let id = UUID()
         var scope: String = ""
@@ -61,8 +76,14 @@ final class AppModel {
     }
 
     var worklistTab: WorklistTab = .tasks
+    var worklistNavFocus: WorklistNavFocus = .active
+    var worklistProjectFilter: String? = nil
     var worklistFocusedKnowledgeID: Int64?
     var newTaskSeed: NewTaskSeed?
+    /// 触发「新建任务」弹窗的脉冲信号（供侧栏按钮、⌘N / ⌘T、菜单栏从任意位置拉起新建任务）。
+    var newTaskPulse: Int = 0
+    /// 原位终端窥视抽屉当前正在查看的本地 tmux 会话名（nil = 收起；不离开当前「我的工作」任务上下文）。
+    var peekingSessionName: String? = nil
     /// 供 ⌘F 在「我的工作」（清单 / 知识库）内就地开关或聚焦搜索框。
     var worklistSearchTogglePulse: Int = 0
     /// 供 ⌘L 在「我的工作 · 清单」直接聚焦顶部主管发话框。
@@ -595,6 +616,45 @@ final class AppModel {
         axisSelected = false; labSelected = false; skillsSelected = false
         claudeMdSelected = false; tunnelsSelected = false; groupNoteSelected = false
         superagentSelected = false; worklistSelected = false
+        peekingSessionName = nil
+    }
+
+    /// 切换「我的工作」左侧一级导航焦点（需要你 / 全部工作 / 已完成）。
+    func selectWorklistFocus(_ focus: WorklistNavFocus) {
+        guard worklistAvailable else { return openSuperagent() }
+        clearToolPanes()
+        worklistSelected = true
+        worklistShowsSettings = false
+        worklistTaskID = nil
+        worklistTab = .tasks
+        worklistNavFocus = focus
+        syncEmbeddedRouterViewing()
+    }
+
+    /// 在左侧栏直接按项目路径过滤「我的工作」（传 nil 表示全部项目）。
+    func selectWorklistProject(_ path: String?) {
+        worklistProjectFilter = path
+        if !worklistSelected || worklistShowsSettings || (worklistTab != .tasks && worklistTab != .knowledge) {
+            openWorklist()
+            worklistTab = .tasks
+        } else if worklistTaskID != nil {
+            worklistTaskID = nil
+        }
+    }
+
+    /// 全局触发新建任务（切回「我的工作 · 清单」并弹出新建任务窗口）。
+    func triggerNewTask() {
+        guard worklistAvailable else { return openSuperagent() }
+        peekingSessionName = nil
+        if !worklistSelected || worklistShowsSettings {
+            openWorklist()
+        }
+        if worklistTab == .router {
+            worklistTab = .tasks
+        }
+        worklistTaskID = nil
+        syncEmbeddedRouterViewing()
+        newTaskPulse += 1
     }
 
     /// 「我的工作」可用：启动时的工单 → 任务迁移成功。失败时回退到旧的主管面板（注意事项 K-05）。
@@ -605,10 +665,22 @@ final class AppModel {
         worklistSelected && !worklistShowsSettings && worklistTaskID == nil && worklistTab == .router
     }
 
-    /// 同步内嵌主管终端的可见/连接/焦点状态：
+    /// 同步内嵌主管终端或原位窥视抽屉的可见/连接/焦点状态：
+    /// - 在原位窥视抽屉打开时：连接并激活被窥视的终端；
     /// - 在「我的工作 · 主管」可见时：仅主管终端标为正在浏览并懒连接；
-    /// - 切到「清单 / 知识库 / 任务卡 / 设置」时：调用 `leaveTerminals()` 立即释放终端焦点，不吞键盘输入。
+    /// - 切到「清单 / 知识库 / 任务卡 / 设置」且无窥视抽屉时：调用 `leaveTerminals()` 立即释放终端焦点，不吞键盘输入。
     func syncEmbeddedRouterViewing() {
+        if let peekName = peekingSessionName, worklistSelected, let conn = localConnection(named: peekName) {
+            if isEmbeddedRouterVisible && isRouterConnection(conn) {
+                peekingSessionName = nil
+            } else {
+                for c in connections {
+                    if c.id == conn.id { c.markViewed() } else { c.resignViewing() }
+                }
+                ensureConnected(conn.id)
+                return
+            }
+        }
         if isEmbeddedRouterVisible {
             let rid = routerConnection?.id
             for c in connections {

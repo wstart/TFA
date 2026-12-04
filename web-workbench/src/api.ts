@@ -10,6 +10,180 @@ import type {
   TerminalSessionDTO,
 } from './types';
 
+export type InputAttachmentKind = 'image' | 'file' | 'directory' | 'snippet';
+
+export interface InputAttachmentDTO {
+  id: string;
+  name: string;
+  path: string;
+  kind: InputAttachmentKind;
+  byte_count: number;
+}
+
+export type InputRouteMode = 'smart' | 'quickAnswer' | 'splitTask' | 'terminal';
+
+export type InputSpeedProfile = 'fastAgy' | 'localAxis' | 'globalModel';
+
+export interface DirectReplyDTO {
+  id: string;
+  question: string;
+  answer_markdown: string;
+  suggested_title: string;
+  suggested_items: string[];
+  scope: string;
+  created_at: number;
+  is_streaming?: boolean;
+}
+
+export interface RouterLiveResponse {
+  ok: boolean;
+  is_busy: boolean;
+  sending: boolean;
+  activity_line: string;
+  direct_reply: DirectReplyDTO | null;
+}
+
+export interface SendToRouterPayload {
+  text: string;
+  scope?: string;
+  auto_assign?: boolean;
+  mode?: InputRouteMode;
+  speed_profile?: InputSpeedProfile;
+  referenced_tasks?: number[];
+  attachments?: InputAttachmentDTO[];
+}
+
+export interface SendToRouterResponse {
+  ok: boolean;
+  message?: string;
+  kind?:
+    | 'org_joined'
+    | 'quick_answer'
+    | 'tasks_created'
+    | 'attached_ticket'
+    | 'sent_to_terminal'
+    | 'failed';
+  direct_reply?: DirectReplyDTO | null;
+  task_ids?: number[];
+  auto_assigned?: boolean;
+  ticket_id?: number;
+}
+
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+
+function readFileAsBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('读取本地附件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function inferAttachmentKind(name: string, mimeType?: string): InputAttachmentKind {
+  if (mimeType && mimeType.toLowerCase().startsWith('image/')) return 'image';
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'tiff', 'bmp', 'svg'].includes(ext)) {
+    return 'image';
+  }
+  return 'file';
+}
+
+export async function uploadInputAttachment(
+  input:
+    | File
+    | {
+        name: string;
+        kind?: InputAttachmentKind;
+        data_base64: string;
+      },
+): Promise<{ ok: boolean; attachment: InputAttachmentDTO }> {
+  if (input instanceof File) {
+    if (input.size > MAX_ATTACHMENT_BYTES) {
+      throw new ApiError('单个附件大小不能超过 15 MB', 413, 'payload_too_large');
+    }
+    const base64 = await readFileAsBase64(input);
+    const fallbackName = input.type.startsWith('image/') ? 'paste.png' : 'upload.dat';
+    const fileName = input.name?.trim() || fallbackName;
+    const kind = inferAttachmentKind(fileName, input.type);
+    return requestJSON<{ ok: boolean; attachment: InputAttachmentDTO }>('/api/input/upload', {
+      method: 'POST',
+      body: {
+        name: fileName,
+        kind,
+        data_base64: base64,
+      },
+    });
+  }
+  return requestJSON<{ ok: boolean; attachment: InputAttachmentDTO }>('/api/input/upload', {
+    method: 'POST',
+    body: {
+      name: input.name,
+      kind: input.kind ?? inferAttachmentKind(input.name),
+      data_base64: input.data_base64,
+    },
+  });
+}
+
+export function sendToRouter(
+  payload: string | SendToRouterPayload,
+): Promise<SendToRouterResponse> {
+  const body: SendToRouterPayload =
+    typeof payload === 'string' ? { text: payload } : payload;
+  return requestJSON<SendToRouterResponse>('/api/router/send', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function fetchRouterLive(): Promise<RouterLiveResponse> {
+  return requestJSON<RouterLiveResponse>('/api/router/live');
+}
+
+export function cancelRouterInput(): Promise<{ ok: boolean }> {
+  return requestJSON<{ ok: boolean }>('/api/router/cancel', {
+    method: 'POST',
+  });
+}
+
+export function dismissDirectReply(): Promise<{ ok: boolean }> {
+  return requestJSON<{ ok: boolean }>('/api/router/dismiss-reply', {
+    method: 'POST',
+  });
+}
+
+export function promoteDirectReply(payload?: {
+  auto_assign?: boolean;
+}): Promise<{ ok: boolean; task_id: number | null }> {
+  return requestJSON<{ ok: boolean; task_id: number | null }>('/api/router/promote-reply', {
+    method: 'POST',
+    body: payload ?? {},
+  });
+}
+
+export function extractSnapshotDirectReply(snapshot: SnapshotDTO): DirectReplyDTO | null {
+  const routerExt = snapshot.router as SnapshotDTO['router'] & {
+    direct_reply?: DirectReplyDTO | null;
+  };
+  if (routerExt?.direct_reply) return routerExt.direct_reply;
+  const topExt = snapshot as SnapshotDTO & {
+    direct_reply?: DirectReplyDTO | null;
+  };
+  return topExt.direct_reply ?? null;
+}
+
+export function formatByteSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1024).toFixed(1)} MB`;
+}
+
 let csrfToken = '';
 let onUnauthorizedCb: (() => void) | null = null;
 
@@ -203,11 +377,19 @@ export const api = {
       `/api/terminals/screen?target=${encodeURIComponent(target)}`,
     ),
 
-  sendToSupervisor: (text: string) =>
-    requestJSON<{ ok: boolean; message?: string }>('/api/router/send', {
-      method: 'POST',
-      body: { text },
-    }),
+  uploadInputAttachment,
+
+  sendToRouter,
+
+  fetchRouterLive,
+
+  cancelRouterInput,
+
+  dismissDirectReply,
+
+  promoteDirectReply,
+
+  sendToSupervisor: (text: string) => sendToRouter({ text }),
 
   restartSupervisor: () =>
     requestJSON<{ ok: boolean }>('/api/router/restart', { method: 'POST' }),

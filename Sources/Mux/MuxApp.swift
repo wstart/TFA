@@ -12,37 +12,84 @@ struct MuxApp: App {
         // can live in only one window. A second main window (⌘N, or macOS restoring two) would steal the
         // views, leaving the other window's terminals blank and swallowing keystrokes.
         Window("TFA", id: "main") { mainContent }
+            .defaultSize(width: 1260, height: 820)
             .commands {
-            // Replace the default File ▸ Close (⌘W) so the SINGLE ⌘W in the app means "detach the
-            // selected terminal", with no ambiguous second ⌘W binding fighting the window-close item.
+            CommandGroup(replacing: .newItem) {
+                Button("新建任务…") {
+                    if !(NSApp.mainWindow?.isVisible ?? false) {
+                        delegate.showMainWindow()
+                    }
+                    appModel.requestNewTaskFromAnywhere()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            // Replace the default File ▸ Close (⌘W):
+            // 1. If the in-place peek terminal drawer is open, close it first without leaving the worklist;
+            // 2. If viewing a full-screen terminal, detach that terminal;
+            // 3. Disabled on pure「我的工作」or other tool pages so ⌘W never closes the workbench by mistake.
             CommandGroup(replacing: .saveItem) {
-                Button("关闭终端") {
-                    if let c = appModel.selectedConnection { appModel.detachTerminal(c) }
+                let isPeeking = appModel.peekingSessionName != nil
+                let canDetachFullScreenTerminal = !isOnNonTerminalPane && appModel.selectedConnection != nil
+                Button(isPeeking ? "收起终端抽屉" : "关闭终端") {
+                    if appModel.peekingSessionName != nil {
+                        appModel.closePeekTerminal()
+                    } else if !isOnNonTerminalPane, let c = appModel.selectedConnection {
+                        appModel.detachTerminal(c)
+                    }
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(appModel.selectedConnection == nil || appModel.worklistSelected)
+                .disabled(!isPeeking && !canDetachFullScreenTerminal)
             }
             // App/menu-level shortcuts: AppKit resolves these before the focused SwiftTerm view,
             // so ⌘-shortcuts are not swallowed by the shell.
-            CommandMenu("终端") {
-                Button("新建终端") { appModel.newTerminal() }
-                    .keyboardShortcut("t")
+            CommandMenu("工作台") {
+                Button("新建任务…") {
+                    appModel.requestNewTaskFromAnywhere()
+                }
+                .keyboardShortcut("t", modifiers: .command)
 
-                Button(appModel.sidebarCollapsed ? "显示侧栏" : "隐藏侧栏") {
+                Button("向主管发话") {
+                    appModel.focusSupervisorInput()
+                }
+                .keyboardShortcut("l", modifiers: .command)
+
+                Button("全局快速跳转…") {
+                    appModel.isShowingQuickSwitch = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Divider()
+
+                Button("需要你") {
+                    appModel.selectWorklistFocus(.inbox)
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("全部工作") {
+                    appModel.selectWorklistFocus(.active)
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Button("已完成归档") {
+                    appModel.selectWorklistFocus(.done)
+                }
+                .keyboardShortcut("3", modifiers: .command)
+
+                Button("知识库") {
+                    appModel.openKnowledgeBase()
+                }
+                .keyboardShortcut("4", modifiers: .command)
+
+                Button("主管对话") {
+                    appModel.openRouter()
+                }
+                .keyboardShortcut("5", modifiers: .command)
+
+                Button("显示 / 隐藏侧栏") {
                     appModel.toggleSidebar()
                 }
                 .keyboardShortcut("\\", modifiers: .command)
 
-                Divider()
-
-                Button("快速切换…") { appModel.isShowingQuickSwitch = true }
-                    .keyboardShortcut("k")
-                    .disabled(appModel.connections.isEmpty)
-
-                Button("下一个终端") { appModel.selectNext() }
-                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-                Button("上一个终端") { appModel.selectPrev() }
-                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
                 // 先跳需要你的任务卡，再跳终端（注意事项 F-15）。
                 Button("下一个需要你的") { appModel.selectNextUnseen() }
                     .keyboardShortcut("]", modifiers: .command)
@@ -50,15 +97,6 @@ struct MuxApp: App {
                 Button("下一个等待回复的") { appModel.selectNextAttention() }
                     .keyboardShortcut("]", modifiers: [.command, .shift])
                     .disabled(appModel.attentionCount == 0)
-
-                Divider()
-
-                ForEach(1...9, id: \.self) { n in
-                    Button("选择终端 \(n)") { appModel.selectIndex(n) }
-                        .keyboardShortcut(KeyEquivalent(Character("\(n)")))
-                }
-
-                Divider()
 
                 let inWorklistSearchable = appModel.worklistSelected
                     && !appModel.worklistShowsSettings
@@ -73,20 +111,21 @@ struct MuxApp: App {
                         appModel.isShowingSearch = true
                     }
                 }
-                .keyboardShortcut("f")
-
-                Button("向主管发话") {
-                    appModel.openWorklist()
-                    appModel.worklistTab = .tasks
-                    appModel.routerInputFocusPulse += 1
-                }
-                .keyboardShortcut("l", modifiers: .command)
-
-                Button("查看历史…") { appModel.showHistoryViewer() }
-                    .keyboardShortcut("h", modifiers: [.command, .shift])
-                    .disabled((appModel.isEmbeddedRouterVisible ? appModel.routerConnection : appModel.selectedConnection) == nil)
+                .keyboardShortcut("f", modifiers: .command)
 
                 Divider()
+
+                Button("新建后台终端…") { appModel.newTerminal() }
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
+
+                Button("下一个终端") { appModel.selectNext() }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                Button("上一个终端") { appModel.selectPrev() }
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+
+                Button("查看终端历史…") { appModel.showHistoryViewer() }
+                    .keyboardShortcut("h", modifiers: [.command, .shift])
+                    .disabled((appModel.isEmbeddedRouterVisible ? appModel.routerConnection : appModel.selectedConnection) == nil)
 
                 Button("放大字号") { appModel.incFont() }
                     .keyboardShortcut("+", modifiers: .command)
@@ -108,6 +147,17 @@ struct MuxApp: App {
             SettingsView()
                 .environment(appModel)
         }
+    }
+
+    private var isOnNonTerminalPane: Bool {
+        appModel.worklistSelected
+            || appModel.superagentSelected
+            || appModel.axisSelected
+            || appModel.labSelected
+            || appModel.skillsSelected
+            || appModel.claudeMdSelected
+            || appModel.tunnelsSelected
+            || appModel.groupNoteSelected
     }
 
     private var mainContent: some View {
@@ -151,7 +201,40 @@ struct MuxApp: App {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+extension AppModel {
+    /// 全局唤起「新建任务」弹窗，兼容从非「我的工作」视图跨页挂载时的脉冲投递。
+    func requestNewTaskFromAnywhere() {
+        let wasMounted = worklistSelected && !worklistShowsSettings
+        triggerNewTask()
+        if !wasMounted, worklistAvailable {
+            DispatchQueue.main.async { [weak self] in
+                self?.newTaskPulse &+= 1
+            }
+        }
+    }
+
+    /// 切回「我的工作 · 清单」并聚焦顶部主管发话输入框（兼容跨页挂载与弹窗收起后的焦点移交）。
+    func focusSupervisorInput() {
+        guard worklistAvailable else {
+            openSuperagent()
+            return
+        }
+        peekingSessionName = nil
+        if !worklistSelected || worklistShowsSettings || worklistTaskID != nil {
+            openWorklist()
+        }
+        if worklistTab != .tasks {
+            worklistTab = .tasks
+        }
+        syncEmbeddedRouterViewing()
+        routerInputFocusPulse &+= 1
+        DispatchQueue.main.async { [weak self] in
+            self?.routerInputFocusPulse &+= 1
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuDelegate {
     var appModel: AppModel?
     private var signalSources: [DispatchSourceSignal] = []
     private var statusItem: NSStatusItem?
@@ -170,22 +253,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         mainWindow = window
         window.delegate = self
         if statusItem == nil { installStatusItem() }
-        // Open in native macOS full screen (its own Space, menu bar hidden) on every launch.
+        // Retain native macOS full-screen capability via the green traffic-light button without
+        // forcing an isolated full-screen Space on launch.
         window.collectionBehavior.insert(.fullScreenPrimary)
-        if !window.styleMask.contains(.fullScreen) {
-            window.toggleFullScreen(nil)
+        let autosaveName = "TFAMainWindow"
+        let restored = window.setFrameUsingName(autosaveName)
+        if !restored || window.frame.width < 900 || window.frame.height < 560 {
+            var defaultSize = NSSize(width: 1260, height: 820)
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                defaultSize.width = max(900, min(defaultSize.width, visible.width))
+                defaultSize.height = max(560, min(defaultSize.height, visible.height))
+            }
+            window.setContentSize(defaultSize)
+            window.center()
         }
+        _ = window.setFrameAutosaveName(autosaveName)
     }
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: "TFA")
+        let icon = NSImage(systemSymbolName: "checklist", accessibilityDescription: "TFA 工作台")
+        icon?.isTemplate = true
+        item.button?.image = icon
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 TFA", action: #selector(showMainWindow), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 TFA", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.delegate = self
+        rebuildStatusMenu(menu)
         item.menu = menu
         statusItem = item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildStatusMenu(menu)
+    }
+
+    private func rebuildStatusMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        let needCount = MainActor.assumeIsolated { appModel?.superagent.tasksNeedingYou.count ?? 0 }
+        if needCount > 0 {
+            let inboxItem = NSMenuItem(
+                title: "需要你处理：\(needCount) 件",
+                action: #selector(statusOpenInbox),
+                keyEquivalent: ""
+            )
+            inboxItem.target = self
+            menu.addItem(inboxItem)
+        } else {
+            let openItem = NSMenuItem(
+                title: "打开我的工作",
+                action: #selector(statusOpenWorklist),
+                keyEquivalent: ""
+            )
+            openItem.target = self
+            menu.addItem(openItem)
+        }
+
+        let newTaskItem = NSMenuItem(
+            title: "新建任务…",
+            action: #selector(statusCreateNewTask),
+            keyEquivalent: ""
+        )
+        newTaskItem.target = self
+        menu.addItem(newTaskItem)
+
+        let speakItem = NSMenuItem(
+            title: "向主管发话…",
+            action: #selector(statusSpeakToSupervisor),
+            keyEquivalent: ""
+        )
+        speakItem.target = self
+        menu.addItem(speakItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出 TFA",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        menu.addItem(quitItem)
+    }
+
+    @objc private func statusOpenInbox() {
+        showMainWindow()
+        MainActor.assumeIsolated {
+            appModel?.selectWorklistFocus(.inbox)
+        }
+    }
+
+    @objc private func statusOpenWorklist() {
+        showMainWindow()
+        MainActor.assumeIsolated {
+            appModel?.openWorklist()
+        }
+    }
+
+    @objc private func statusCreateNewTask() {
+        showMainWindow()
+        MainActor.assumeIsolated {
+            appModel?.requestNewTaskFromAnywhere()
+        }
+    }
+
+    @objc private func statusSpeakToSupervisor() {
+        showMainWindow()
+        MainActor.assumeIsolated {
+            appModel?.focusSupervisorInput()
+        }
     }
 
     /// Closing the main window hides it instead — the app drops to a menu-bar accessory and the

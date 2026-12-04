@@ -7,6 +7,7 @@ import {
   Moon,
   Sun,
   Terminal,
+  X,
 } from 'lucide-react';
 import { api, setCsrfToken, setUnauthorizedHandler } from './api';
 import { AuthGate } from './AuthGate';
@@ -17,7 +18,7 @@ import { TasksView } from './TasksView';
 import { TerminalView } from './TerminalView';
 import type { SnapshotDTO, TaskDTO } from './types';
 
-type TabKind = 'tasks' | 'terminal' | 'knowledge';
+type TabKind = 'tasks' | 'knowledge';
 type ThemeMode = 'light' | 'dark' | 'auto';
 
 const THEME_KEY = 'tfa-wb-theme';
@@ -42,6 +43,8 @@ export function App() {
   const [tab, setTab] = useState<TabKind>('tasks');
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
   const [terminalTarget, setTerminalTarget] = useState<string>('router');
+  const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
+  const [hasOpenedTerminal, setHasOpenedTerminal] = useState(false);
   const [focusedKbId, setFocusedKbId] = useState<number | null>(null);
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -127,12 +130,40 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [authenticated, loadSnapshot]);
 
+  const openTerminalDrawer = useCallback((tgt = 'router') => {
+    setTerminalTarget(tgt);
+    setHasOpenedTerminal(true);
+    setTerminalDrawerOpen(true);
+  }, []);
+
+  const toggleTerminalDrawer = useCallback(() => {
+    setTerminalDrawerOpen((prev) => {
+      if (!prev) setHasOpenedTerminal(true);
+      return !prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!terminalDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setTerminalDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [terminalDrawerOpen]);
+
   const handleLogout = async () => {
     try {
       await api.authLogout();
     } catch {
       // 忽略
     }
+    setTerminalDrawerOpen(false);
+    setHasOpenedTerminal(false);
     setAuthenticated(false);
     setSnapshot(null);
     void checkAuth();
@@ -177,13 +208,21 @@ export function App() {
     <div className="wb-shell">
       <header className="wb-topbar">
         <div className="wb-topbar-inner">
-          <div className="wb-brand">
+          <button
+            type="button"
+            className="wb-brand wb-brand-btn"
+            onClick={() => {
+              setTab('tasks');
+              setSelectedTaskId(null);
+            }}
+            title="回到我的工作"
+          >
             <span className="wb-brand-mark">T</span>
             <div className="wb-brand-text">
-              <strong>我的工作</strong>
+              <strong>远程工作台</strong>
               <span className="wb-muted small">{machineName}</span>
             </div>
-          </div>
+          </button>
 
           <nav className="wb-segmented" role="tablist" aria-label="主工作区导航">
             <button
@@ -197,19 +236,8 @@ export function App() {
               }}
             >
               <ClipboardList size={14} />
-              <span>清单</span>
+              <span>我的工作</span>
               {needsCount > 0 ? <span className="wb-nav-dot">{needsCount}</span> : null}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'terminal'}
-              className={tab === 'terminal' ? 'is-active' : ''}
-              onClick={() => setTab('terminal')}
-            >
-              <Terminal size={14} />
-              <span>主管</span>
-              {snapshot?.router.is_busy ? <span className="wb-busy-dot" /> : null}
             </button>
             <button
               type="button"
@@ -224,6 +252,17 @@ export function App() {
           </nav>
 
           <div className="wb-top-right">
+            <button
+              type="button"
+              className={`wb-btn quiet small wb-top-term-btn${terminalDrawerOpen ? ' is-open' : ''}`}
+              onClick={toggleTerminalDrawer}
+              aria-expanded={terminalDrawerOpen}
+              title="展开或收起后台终端抽屉"
+            >
+              <Terminal size={14} />
+              <span className="wb-top-term-label">后台终端</span>
+              {snapshot?.router.is_busy ? <span className="wb-busy-dot" title="运行中" /> : null}
+            </button>
             <div className="wb-theme-toggle" role="group" aria-label="主题切换">
               <button
                 type="button"
@@ -262,7 +301,7 @@ export function App() {
         </div>
       </header>
 
-      <main className={`wb-main${tab === 'terminal' || selectedTaskId ? ' is-wide' : ''}`}>
+      <main className={`wb-main${tab === 'tasks' && selectedTaskId !== null ? ' is-wide' : ''}`}>
         {!snapshot ? (
           <section className="wb-card">
             <div className="wb-muted">正在同步工作清单…</div>
@@ -276,10 +315,7 @@ export function App() {
               onBack={() => setSelectedTaskId(null)}
               onRefreshSnapshot={() => loadSnapshot(true)}
               onOpenAssign={(t) => setAssignTask(t)}
-              onOpenTerminal={(tgt) => {
-                setTerminalTarget(tgt);
-                setTab('terminal');
-              }}
+              onOpenTerminal={(tgt) => openTerminalDrawer(tgt)}
               onOpenTask={(id) => setSelectedTaskId(id)}
               onOpenKnowledge={(kbId) => {
                 setFocusedKbId(kbId);
@@ -301,19 +337,10 @@ export function App() {
                 setNewTaskOpen(true);
               }}
               onOpenAssign={(t) => setAssignTask(t)}
-              onOpenTerminal={(tgt) => {
-                setTerminalTarget(tgt);
-                setTab('terminal');
-              }}
+              onOpenTerminal={(tgt) => openTerminalDrawer(tgt)}
               onNotify={notify}
             />
           )
-        ) : tab === 'terminal' ? (
-          <TerminalView
-            initialTarget={terminalTarget}
-            onTargetChange={(tgt) => setTerminalTarget(tgt)}
-            onNotify={notify}
-          />
         ) : (
           <KnowledgeView
             snapshot={snapshot}
@@ -332,6 +359,50 @@ export function App() {
           />
         )}
       </main>
+
+      {/* 原位右侧/底部滑出终端窥视抽屉（不销毁或跳离当前工作页） */}
+      <div
+        className={`wb-term-drawer-backdrop${terminalDrawerOpen ? ' is-open' : ''}`}
+        aria-hidden="true"
+        onClick={() => setTerminalDrawerOpen(false)}
+      />
+      <aside
+        className={`wb-term-drawer${terminalDrawerOpen ? ' is-open' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-hidden={!terminalDrawerOpen}
+        aria-label="后台终端"
+      >
+        <div className="wb-term-drawer-head">
+          <div className="wb-term-drawer-title">
+            <Terminal size={15} />
+            <strong>后台终端</strong>
+            <span className="wb-muted small wb-term-drawer-sub">原位查看与辅助排障，关闭不影响当前工作</span>
+          </div>
+          <div className="wb-term-drawer-actions">
+            <kbd className="wb-kbd">Esc</kbd>
+            <button
+              type="button"
+              className="wb-btn quiet small"
+              onClick={() => setTerminalDrawerOpen(false)}
+              title="收起终端抽屉 (Esc)"
+            >
+              <X size={15} />
+              <span>收起</span>
+            </button>
+          </div>
+        </div>
+        <div className="wb-term-drawer-body">
+          {hasOpenedTerminal ? (
+            <TerminalView
+              initialTarget={terminalTarget}
+              active={terminalDrawerOpen}
+              onTargetChange={(tgt) => setTerminalTarget(tgt)}
+              onNotify={notify}
+            />
+          ) : null}
+        </div>
+      </aside>
 
       {snapshot ? (
         <>

@@ -15,15 +15,19 @@ private enum SidebarDrag {
     }
 }
 
-/// The left panel: one header row (host · project scope + filter field, 待处理, 「+」), and
-/// the terminal list organized into collapsible groups (#6). Click to switch; right-click a row to
-/// rename / move to a group / close / kill.
+/// The left panel centered around「我的工作」:
+/// 1. Compact host/workspace scope selector + prominent「+ 新建任务」button
+/// 2. Primary navigation「我的工作」(需要你 / 全部工作 / 已完成 / 知识库 / 主管对话)
+/// 3. Project focus list「项目」(全部项目 + deduplicated workspace & task folders)
+/// 4. Bottom collapsible drawer「后台运行与终端」(collapsed by default; expands full terminal groups & drag-drop)
+/// 5. Bottom「ToolDock」(Skills / 指令 / 工具 / 设置)
 struct SidebarView: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var filter: String = ""
+    @State private var showTerminalFilter = false
 
     @State private var showHostSheet = false
     @State private var showServerSheet = false
@@ -41,6 +45,9 @@ struct SidebarView: View {
 
     /// Persisted set of collapsed group ids (comma-joined uuid strings). Groups default to expanded.
     @AppStorage("collapsedGroups") private var collapsedRaw: String = ""
+
+    /// Whether the bottom「后台运行与终端」drawer is expanded (collapsed by default so tasks stay front and center).
+    @AppStorage("sidebarTerminalsExpanded") private var terminalsExpanded = false
 
     /// Drag-and-drop hover targets — drive a highlight so you can SEE where a dragged terminal will
     /// land. `dropTargetGroup` = the group folder currently hovered; `ungroupedDropTargeted` = the
@@ -64,106 +71,86 @@ struct SidebarView: View {
             || appModel.superagentSelected || appModel.worklistSelected
     }
 
+    private struct SidebarProjectItem: Identifiable, Equatable {
+        let path: String
+        let name: String
+        let openCount: Int
+        var id: String { path }
+    }
+
+    private var projectItems: [SidebarProjectItem] {
+        let sa = appModel.superagent
+        let store = WorkspaceStore.shared
+        var openByScope: [String: Int] = [:]
+        for tv in sa.openTasks where !tv.task.scope.isEmpty {
+            openByScope[tv.task.scope, default: 0] += 1
+        }
+        var seen: Set<String> = []
+        var items: [SidebarProjectItem] = []
+
+        for ws in store.projects {
+            let p = ws.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty, seen.insert(p).inserted else { continue }
+            let displayName = ws.name.isEmpty ? WorklistSections.projectName(p) : ws.name
+            items.append(SidebarProjectItem(path: p, name: displayName, openCount: openByScope[p] ?? 0))
+        }
+        for p in WorklistSections.projects(sa.tasks) where seen.insert(p).inserted {
+            items.append(SidebarProjectItem(path: p, name: WorklistSections.projectName(p), openCount: openByScope[p] ?? 0))
+        }
+        if let active = appModel.worklistProjectFilter, !active.isEmpty, seen.insert(active).inserted {
+            items.append(SidebarProjectItem(path: active, name: WorklistSections.projectName(active), openCount: openByScope[active] ?? 0))
+        }
+        return items
+    }
+
+    private func selectProject(_ path: String?) {
+        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+            if let path {
+                WorkspaceStore.shared.selectedID = WorkspaceStore.shared.projects.first(where: { $0.path == path })?.id
+                appModel.selectWorklistProject(path)
+            } else {
+                WorkspaceStore.shared.selectedID = nil
+                appModel.selectWorklistProject(nil)
+            }
+        }
+    }
+
     var body: some View {
         @Bindable var model = appModel
+        let projects = projectItems
         VStack(spacing: 0) {
             SidebarHeader(
-                filter: $filter,
+                projectItems: projects.map { ($0.path, $0.name) },
+                onSelectProject: { selectProject($0) },
                 onAddHost: { sshHost = ""; sshUser = ""; sshPassword = ""; sshArgs = ""; showHostSheet = true },
                 onManageServers: { showServerSheet = true },
-                onManageProjects: { showProjects = true },
-                onNewGroup: { startNewGroup() }
+                onManageProjects: { showProjects = true }
             )
-            let endedCount = appModel.visibleConnections.filter(\.isEnded).count
-            if endedCount > 0 {
-                SegmentedBar(selection: $showEnded, options: [
-                    (false, "在线 \(appModel.visibleConnections.count - endedCount)"),
-                    (true, "已断开 \(endedCount)"),
-                ])
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-            }
 
-            List(selection: Binding(
-                get: { toolPaneOpen ? nil : model.selectedConnectionID },
-                set: {
-                    guard let id = $0 else { return }
-                    if id == appModel.routerConnection?.id {
-                        model.openRouter()
+            // Primary navigation: 我的工作 + 项目
+            Group {
+                if terminalsExpanded {
+                    if projects.count > 4 {
+                        ScrollView {
+                            primaryNavigationContent(projects: projects)
+                        }
+                        .frame(maxHeight: 330)
                     } else {
-                        model.activateTerminal(id)
+                        primaryNavigationContent(projects: projects)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                }
-            )) {
-                if showEnded && endedCount > 0 {
-                    EndedActionsRow(count: endedCount,
-                                    onRestoreAll: { appModel.restoreAllEnded() },
-                                    onRemoveAll: { confirmRemoveAllEnded = true })
-                        .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
-                }
-                if !showEnded && filter.isEmpty {
-                    WorklistRow()
-                        .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
-                }
-                let ungrouped = filtered(showEnded ? appModel.visibleEndedUngroupedTerminals
-                                                   : appModel.visibleUngroupedTerminals)
-                Section {
-                    if !ungrouped.isEmpty {
-                        let hasGroups = !appModel.currentGroups.isEmpty
-                        if hasGroups {
-                            defaultHeaderRow(count: ungrouped.count)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 2, trailing: 8))
-                        }
-                        if !hasGroups || !defaultCollapsed || !filter.trimmingCharacters(in: .whitespaces).isEmpty {
-                            ForEach(ungrouped) {
-                                row($0)
-                                    .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
-                                    .transition(.opacity)
-                            }
-                        }
+                } else {
+                    ScrollView {
+                        primaryNavigationContent(projects: projects)
                     }
-                } header: {
-                    if ungroupedDropTargeted {
-                        Text("松手 → 移出分组")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.brand)
-                    }
-                }
-                .dropDestination(for: String.self) { keys, _ in
-                    for key in keys {
-                        if let gid = SidebarDrag.groupID(from: key) {
-                            appModel.moveGroup(gid, before: appModel.currentGroups.first?.id) // → first folder
-                        } else if let conn = appModel.connections.first(where: { $0.groupKey == key }) {
-                            appModel.removeFromGroups(conn)
-                        }
-                    }
-                    ungroupedDropTargeted = false; dropTargetGroup = nil
-                    return true
-                } isTargeted: { ungroupedDropTargeted = $0 }
-                ForEach(appModel.currentGroups) { group in
-                    groupTree(group)
-                }
-                if appModel.isDiscoveringSessions {
-                    HStack(spacing: Theme.Space.sm) {
-                        ProgressView().controlSize(.small)
-                        Text("正在发现 \(appModel.currentHost.label) 的会话…")
-                            .font(Theme.Font.rowSubtitle)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if ungrouped.isEmpty && appModel.currentGroups.isEmpty {
-                    Text(filter.isEmpty
-                         ? "\(appModel.currentHost.label) 还没有终端 — 点右上角 + 新建"
-                         : "没有匹配「\(filter)」的终端")
-                        .font(Theme.Font.rowSubtitle)
-                        .foregroundStyle(.secondary)
+                    .frame(maxHeight: .infinity)
                 }
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
 
-            // Bottom tool dock (DESIGN.md v2): Tasks + Tunnels + CLAUDE.md + Skills + Lab as an
-            // equal-width icon+label row.
+            // Bottom collapsible drawer: 后台运行与终端
+            terminalsDrawer(model: model)
+
+            // Bottom tool dock: Skills + 指令 + 工具 + 设置
             ToolDock()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -175,6 +162,14 @@ struct SidebarView: View {
         }
         .onChange(of: appModel.visibleConnections.contains(where: \.isEnded)) { _, any in
             if !any { showEnded = false }
+        }
+        .onChange(of: appModel.worklistProjectFilter) { _, newPath in
+            let matchedID = newPath.flatMap { path in
+                WorkspaceStore.shared.projects.first(where: { $0.path == path })?.id
+            }
+            if WorkspaceStore.shared.selectedID != matchedID {
+                WorkspaceStore.shared.selectedID = matchedID
+            }
         }
         .alert(groupRenameID == nil ? "新建分组" : "重命名分组", isPresented: $groupAlertShown) {
             TextField("分组名称", text: $groupAlertName)
@@ -198,6 +193,325 @@ struct SidebarView: View {
         } message: {
             Text("从侧栏和恢复记录中删除，之后无法再恢复。不影响磁盘上的文件夹和文件。")
         }
+    }
+
+    // MARK: - Primary Navigation (我的工作 + 项目)
+
+    private func primaryNavigationContent(projects: [SidebarProjectItem]) -> some View {
+        let sa = appModel.superagent
+        let inWorklist = appModel.worklistSelected && !appModel.worklistShowsSettings
+        let needsCount = sa.tasksNeedingYou.count
+        let openCount = sa.openTasks.count
+        let doneCount = sa.tasks.filter { $0.task.status == .done }.count
+        let kbCount = sa.knowledge.count
+        let routerBusy = sa.routerBusy || (appModel.routerConnection.map { appModel.isWorking($0) } ?? false)
+
+        return VStack(alignment: .leading, spacing: Theme.Space.lg) {
+            // 第一分区：我的工作
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("我的工作")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.textTertiary)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+
+                SidebarWorkNavRow(
+                    title: "需要你",
+                    icon: "tray.full",
+                    iconTint: needsCount > 0 ? Theme.Status.attention : nil,
+                    isSelected: inWorklist && appModel.worklistTab == .tasks && appModel.worklistNavFocus == .inbox,
+                    action: {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            appModel.selectWorklistFocus(.inbox)
+                        }
+                    }
+                ) {
+                    if needsCount > 0 {
+                        Text("\(needsCount)")
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .contentTransition(.numericText())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 18, minHeight: 16)
+                            .background(Theme.Status.attention, in: Capsule())
+                            .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: needsCount)
+                    }
+                }
+
+                SidebarWorkNavRow(
+                    title: "全部工作",
+                    icon: "checklist",
+                    isSelected: inWorklist && appModel.worklistTab == .tasks && appModel.worklistNavFocus == .active,
+                    action: {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            appModel.selectWorklistFocus(.active)
+                        }
+                    }
+                ) {
+                    quietNavCount(openCount)
+                }
+
+                SidebarWorkNavRow(
+                    title: "已完成",
+                    icon: "checkmark.circle",
+                    isSelected: inWorklist && appModel.worklistTab == .tasks && appModel.worklistNavFocus == .done,
+                    action: {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            appModel.selectWorklistFocus(.done)
+                        }
+                    }
+                ) {
+                    quietNavCount(doneCount)
+                }
+
+                SidebarWorkNavRow(
+                    title: "知识库",
+                    icon: "book.closed",
+                    isSelected: inWorklist && appModel.worklistTab == .knowledge,
+                    action: {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            appModel.openKnowledgeBase(entryID: nil)
+                        }
+                    }
+                ) {
+                    quietNavCount(kbCount)
+                }
+
+                SidebarWorkNavRow(
+                    title: "主管对话",
+                    icon: "bubble.left.and.bubble.right",
+                    isSelected: inWorklist && appModel.worklistTab == .router,
+                    action: {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            appModel.openRouter()
+                        }
+                    }
+                ) {
+                    if routerBusy {
+                        EqualizerBars(animated: !reduceMotion, tint: Theme.brand)
+                    }
+                }
+            }
+
+            // 第二分区：项目
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: 4) {
+                    Text("项目")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.textTertiary)
+                    Spacer(minLength: 4)
+                    Button {
+                        showProjects = true
+                    } label: {
+                        Text("管理…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.textTertiary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .contentShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 4))
+                    .help("管理项目工作区文件夹")
+                    .accessibilityLabel("管理项目")
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+
+                SidebarProjectNavRow(
+                    title: "全部项目",
+                    icon: "square.grid.2x2",
+                    isSelected: appModel.worklistProjectFilter == nil,
+                    count: nil,
+                    helpText: "显示全部项目的任务",
+                    action: { selectProject(nil) }
+                )
+
+                ForEach(projects) { item in
+                    SidebarProjectNavRow(
+                        title: item.name,
+                        icon: appModel.worklistProjectFilter == item.path ? "folder.fill" : "folder",
+                        isSelected: appModel.worklistProjectFilter == item.path,
+                        count: item.openCount > 0 ? item.openCount : nil,
+                        helpText: item.path,
+                        action: { selectProject(item.path) }
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func quietNavCount(_ count: Int) -> some View {
+        if count > 0 {
+            Text("\(count)")
+                .font(.system(size: 11).monospacedDigit())
+                .contentTransition(.numericText())
+                .foregroundStyle(Theme.textTertiary)
+                .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: count)
+        }
+    }
+
+    // MARK: - Bottom Collapsible Drawer (后台运行与终端)
+
+    @ViewBuilder
+    private func terminalsDrawer(model: AppModel) -> some View {
+        @Bindable var bindableModel = model
+        let vis = appModel.visibleConnections
+        let endedCount = vis.filter(\.isEnded).count
+        let liveConns = vis.filter { !$0.isEnded }
+        let workingCount = liveConns.filter { appModel.isWorking($0) }.count
+        let nonTaskAttentionCount = vis.filter { conn in
+            if conn.id == appModel.selectedConnectionID && !toolPaneOpen { return false }
+            if conn.needsAttention || conn.connectError != nil { return true }
+            if let t = appModel.ticket(for: conn), t.ticket.taskID == nil, t.stage.needsPerson != nil { return true }
+            return false
+        }.count
+
+        VStack(spacing: 0) {
+            TerminalsDrawerHeader(
+                expanded: terminalsExpanded,
+                workingCount: workingCount,
+                attentionCount: nonTaskAttentionCount,
+                totalCount: liveConns.isEmpty ? vis.count : liveConns.count,
+                filterActive: showTerminalFilter || !filter.isEmpty,
+                onToggleExpand: {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        terminalsExpanded.toggle()
+                    }
+                },
+                onNewLocalTerminal: { appModel.newTerminal() },
+                onLaunchAntigravity: { appModel.newTerminal(launch: .antigravity) },
+                onLaunchAxisClaude: { appModel.newTerminal(launch: .axisClaude) },
+                onNewGroup: {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        terminalsExpanded = true
+                    }
+                    startNewGroup()
+                },
+                onToggleFilter: {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        if !terminalsExpanded {
+                            terminalsExpanded = true
+                            showTerminalFilter = true
+                        } else {
+                            showTerminalFilter.toggle()
+                            if !showTerminalFilter { filter = "" }
+                        }
+                    }
+                },
+                canLaunchLocalAgent: appModel.currentHost == .local
+            )
+
+            if terminalsExpanded {
+                VStack(spacing: 0) {
+                    if endedCount > 0 {
+                        SegmentedBar(selection: $showEnded, options: [
+                            (false, "在线 \(vis.count - endedCount)"),
+                            (true, "已断开 \(endedCount)"),
+                        ])
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 4)
+                    }
+
+                    if showTerminalFilter || !filter.isEmpty {
+                        FilterField(text: $filter, onCancel: {
+                            Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                                filter = ""
+                                showTerminalFilter = false
+                            }
+                        })
+                        .frame(height: 28)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+                    }
+
+                    List(selection: Binding(
+                        get: { toolPaneOpen ? nil : bindableModel.selectedConnectionID },
+                        set: {
+                            guard let id = $0 else { return }
+                            if id == appModel.routerConnection?.id {
+                                bindableModel.openRouter()
+                            } else {
+                                bindableModel.activateTerminal(id)
+                            }
+                        }
+                    )) {
+                        if showEnded && endedCount > 0 {
+                            EndedActionsRow(count: endedCount,
+                                            onRestoreAll: { appModel.restoreAllEnded() },
+                                            onRemoveAll: { confirmRemoveAllEnded = true })
+                                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                        }
+                        let ungrouped = filtered(showEnded ? appModel.visibleEndedUngroupedTerminals
+                                                           : appModel.visibleUngroupedTerminals)
+                        Section {
+                            if !ungrouped.isEmpty {
+                                let hasGroups = !appModel.currentGroups.isEmpty
+                                if hasGroups {
+                                    defaultHeaderRow(count: ungrouped.count)
+                                        .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 2, trailing: 8))
+                                }
+                                if !hasGroups || !defaultCollapsed || !filter.trimmingCharacters(in: .whitespaces).isEmpty {
+                                    ForEach(ungrouped) {
+                                        row($0)
+                                            .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
+                                            .transition(.opacity)
+                                    }
+                                }
+                            }
+                        } header: {
+                            if ungroupedDropTargeted {
+                                Text("松手 → 移出分组")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.brand)
+                            }
+                        }
+                        .dropDestination(for: String.self) { keys, _ in
+                            for key in keys {
+                                if let gid = SidebarDrag.groupID(from: key) {
+                                    appModel.moveGroup(gid, before: appModel.currentGroups.first?.id) // → first folder
+                                } else if let conn = appModel.connections.first(where: { $0.groupKey == key }) {
+                                    appModel.removeFromGroups(conn)
+                                }
+                            }
+                            ungroupedDropTargeted = false; dropTargetGroup = nil
+                            return true
+                        } isTargeted: { ungroupedDropTargeted = $0 }
+                        ForEach(appModel.currentGroups) { group in
+                            groupTree(group)
+                        }
+                        if appModel.isDiscoveringSessions {
+                            HStack(spacing: Theme.Space.sm) {
+                                ProgressView().controlSize(.small)
+                                Text("正在发现 \(appModel.currentHost.label) 的会话…")
+                                    .font(Theme.Font.rowSubtitle)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if ungrouped.isEmpty && appModel.currentGroups.isEmpty {
+                            Text(filter.isEmpty
+                                 ? "\(appModel.currentHost.label) 还没有终端 — 点上方 + 新建"
+                                 : "没有匹配「\(filter)」的终端")
+                                .font(Theme.Font.rowSubtitle)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .listStyle(.sidebar)
+                    .scrollContentBackground(.hidden)
+                }
+                .frame(minHeight: 150, maxHeight: .infinity)
+                .transition(Theme.Motion.reveal(edge: .bottom, reduceMotion: reduceMotion))
+            }
+        }
+        .overlay(alignment: .top) { Rectangle().fill(Theme.border).frame(height: 1) }
     }
 
     // MARK: - Sections
@@ -272,7 +586,15 @@ struct SidebarView: View {
             // Drag a row onto a group folder to file it there (#8). We carry the stable String
             // groupKey (Transferable) rather than the id so the drop side can re-resolve the session.
             .draggable(conn.groupKey)
-            .contextMenu { SessionMenuItems(conn: conn) }
+            .contextMenu {
+                if appModel.worklistSelected && conn.host == nil && !conn.isEnded {
+                    Button("原位窥视终端") {
+                        appModel.peekTerminal(sessionName: conn.controller.connection.sessionName)
+                    }
+                    Divider()
+                }
+                SessionMenuItems(conn: conn)
+            }
     }
 
     /// A tappable folder header with a self-drawn chevron (rotates 90° on expand). Tapping anywhere on
@@ -450,105 +772,66 @@ struct SidebarView: View {
     }
 }
 
-/// Top of the left panel: clean scope selector on the left, contextual attention pill + search toggle +
-/// primary「+」menu on the right; filter text field expands smoothly on demand underneath.
+/// Top of the left panel: compact host/workspace selector on the left, contextual attention badge,
+/// and the prominent primary「+ 新建任务」button on the right.
 private struct SidebarHeader: View {
     @Environment(AppModel.self) private var appModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Binding var filter: String
+    let projectItems: [(path: String, name: String)]
+    let onSelectProject: (String?) -> Void
     let onAddHost: () -> Void
     let onManageServers: () -> Void
     let onManageProjects: () -> Void
-    let onNewGroup: () -> Void
 
     @State private var scopeHovered = false
-    @State private var showFilter = false
 
     private var hasServers: Bool {
         appModel.knownHosts.contains { if case .ssh = $0 { return true }; return false }
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 6) {
-                scopeMenu
-
-                Spacer(minLength: 4)
-
-                AttentionButton()
-
-                Button {
-                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                        showFilter.toggle()
-                        if !showFilter { filter = "" }
-                    }
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(showFilter || !filter.isEmpty ? Theme.textPrimary : Theme.textSecondary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            showFilter || !filter.isEmpty ? Theme.surface : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                        )
-                        .overlay {
-                            if showFilter || !filter.isEmpty {
-                                RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                }
-                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: Theme.Radius.sm))
-                .help(showFilter ? "收起筛选" : "筛选终端")
-                .accessibilityLabel("筛选终端")
-
-                Menu {
-                    Button { appModel.newTerminal() } label: { Label("启动终端", systemImage: "terminal") }
-                    Button { appModel.newTerminal(launch: .antigravity) } label: { Label("启动 Antigravity (agy)", systemImage: "sparkles") }
-                        .disabled(appModel.currentHost != .local)
-                    Button { appModel.newTerminal(launch: .axisClaude) } label: { Label("启动 axis-claude", systemImage: "cpu") }
-                        .disabled(appModel.currentHost != .local)
-                    Divider()
-                    Button { onNewGroup() } label: { Label("新建分组…", systemImage: "folder.badge.plus") }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.onBrand)
-                        .frame(width: 28, height: 28)
-                        .background(Theme.brand, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("新建终端 (⌘T) · 新建分组")
-                .accessibilityLabel("新建终端或分组")
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
-
-            if showFilter || !filter.isEmpty {
-                FilterField(text: $filter, onCancel: {
-                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                        filter = ""
-                        showFilter = false
-                    }
-                })
-                .frame(height: 28)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
-                .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
-            }
+    private var activeProjectName: String? {
+        if let filterPath = appModel.worklistProjectFilter, !filterPath.isEmpty {
+            return projectItems.first(where: { $0.path == filterPath })?.name
+                ?? WorklistSections.projectName(filterPath)
         }
+        return WorkspaceStore.shared.selected?.name
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            scopeMenu
+
+            Spacer(minLength: 4)
+
+            AttentionButton()
+
+            Button {
+                appModel.triggerNewTask()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("新建任务")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Theme.onBrand)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(Theme.brand, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            }
+            .buttonStyle(PaperPressButtonStyle(cornerRadius: Theme.Radius.sm))
+            .fixedSize()
+            .help("新建任务 (⌘N)")
+            .accessibilityLabel("新建任务")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
     }
 
     private var scopeMenu: some View {
-        @Bindable var store = WorkspaceStore.shared
+        let currentFilter = appModel.worklistProjectFilter
         return Menu {
             Section("主机") {
                 ForEach(Array(appModel.knownHosts.enumerated()), id: \.offset) { _, host in
@@ -564,21 +847,29 @@ private struct SidebarHeader: View {
                 }
             }
             Section("项目") {
-                Picker("项目", selection: $store.selectedID) {
-                    Text("全部项目").tag(nil as UUID?)
-                    ForEach(store.projects) { Text($0.name).tag(Optional($0.id)) }
+                Button {
+                    onSelectProject(nil)
+                } label: {
+                    Label("全部项目", systemImage: currentFilter == nil ? "checkmark" : "square.grid.2x2")
                 }
-                .pickerStyle(.inline)
-                .labelsHidden()
+                ForEach(projectItems, id: \.path) { item in
+                    Button {
+                        onSelectProject(item.path)
+                    } label: {
+                        Label(item.name, systemImage: currentFilter == item.path ? "checkmark" : "folder")
+                    }
+                }
+                Divider()
                 Button { onManageProjects() } label: { Label("管理项目…", systemImage: "folder.badge.gearshape") }
             }
         } label: {
             let host = hostName(appModel.currentHost)
-            let project = store.selected?.name
+            let project = activeProjectName
             ViewThatFits(in: .horizontal) {
                 scopeLabel(host, detail: project)
-                scopeLabel(project ?? host)
-                scopeLabel(project ?? host, truncates: true)
+                scopeLabel(host)
+                scopeLabel(host, truncates: true)
+                scopeLabel(nil)
             }
             .foregroundStyle(Theme.textPrimary)
             .padding(.horizontal, Theme.Space.sm)
@@ -586,7 +877,7 @@ private struct SidebarHeader: View {
             .background(scopeHovered ? Theme.surface : Color.clear,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
             .overlay {
-                if scopeHovered || store.selected != nil {
+                if scopeHovered || project != nil {
                     RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1)
                 }
             }
@@ -596,7 +887,7 @@ private struct SidebarHeader: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .onHover { scopeHovered = $0 }
-        .help(store.selected.map { "\(hostName(appModel.currentHost)) · \($0.name) — 切换主机与项目" } ?? "切换主机与项目")
+        .help(activeProjectName.map { "\(hostName(appModel.currentHost)) · \($0) — 切换主机与项目" } ?? "切换主机与项目")
     }
 
     /// One wording of the scope label: host glyph with a status dot, then (if any) the title, an
@@ -628,10 +919,10 @@ private struct SidebarHeader: View {
                         .lineLimit(1)
                         .fixedSize()
                 }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(Theme.textSecondary)
             }
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 
@@ -1021,80 +1312,206 @@ private struct TerminalRow: View {
     }
 }
 
-private struct WorklistRow: View {
-    @Environment(AppModel.self) private var appModel
+/// Primary navigation row in「我的工作」: clean paper card highlight when selected, subtle hover wash otherwise.
+private struct SidebarWorkNavRow<Trailing: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let title: String
+    let icon: String
+    var iconTint: Color? = nil
+    let isSelected: Bool
+    let action: () -> Void
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Space.sm) {
+                Image(systemName: icon)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(iconTint ?? (isSelected ? Theme.brand : Theme.textSecondary))
+                    .frame(width: 20, height: 20)
+                Text(title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.textPrimary : Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: Theme.Space.xs)
+                trailing()
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                        .fill(Theme.surface)
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1))
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        }
+        .buttonStyle(PaperPressButtonStyle(hoverWash: !isSelected, cornerRadius: Theme.Radius.sm))
+        .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: isSelected)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Project filter row in「项目」: warm parchment highlight when active so the eye distinguishes
+/// the active project scope from the primary「我的工作」destination above.
+private struct SidebarProjectNavRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let title: String
+    let icon: String
+    let isSelected: Bool
+    let count: Int?
+    let helpText: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Space.sm) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.textPrimary : Theme.textTertiary)
+                    .frame(width: 20, height: 20)
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.textPrimary : Theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: Theme.Space.xs)
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .contentTransition(.numericText())
+                        .foregroundStyle(isSelected ? Theme.textSecondary : Theme.textTertiary)
+                        .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: count)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                        .fill(Theme.surface2)
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1))
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        }
+        .buttonStyle(PaperPressButtonStyle(hoverWash: !isSelected, cornerRadius: Theme.Radius.sm))
+        .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: isSelected)
+        .help(helpText)
+        .accessibilityLabel(count.map { "\(title)，\($0) 项未完成" } ?? title)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Quiet 1-line header for the bottom「后台运行与终端」collapsible drawer:
+/// shows a disclosure chevron, title, live activity summary (amber bell / N 运行中 + equalizer / quiet count),
+/// and a subtle「+」menu for launching terminals, groups, or filtering.
+private struct TerminalsDrawerHeader: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let expanded: Bool
+    let workingCount: Int
+    let attentionCount: Int
+    let totalCount: Int
+    let filterActive: Bool
+    let onToggleExpand: () -> Void
+    let onNewLocalTerminal: () -> Void
+    let onLaunchAntigravity: () -> Void
+    let onLaunchAxisClaude: () -> Void
+    let onNewGroup: () -> Void
+    let onToggleFilter: () -> Void
+    let canLaunchLocalAgent: Bool
+
     @State private var hovered = false
 
     var body: some View {
-        let sa = appModel.superagent
-        let needs = sa.tasksNeedingYou.count
-        let routerBusy = sa.routerBusy || (appModel.routerConnection.map { appModel.isWorking($0) } ?? false)
-        let active = appModel.worklistSelected && !appModel.worklistShowsSettings
-        let subtitle = WorklistSidebarText.subtitle(needs: needs, unassigned: sa.unassignedTasks.count, open: sa.openTasks.count,
-                                                    available: appModel.worklistAvailable)
-        Button { appModel.openWorklist() } label: {
-            HStack(spacing: Theme.Space.md) {
-                Image(systemName: "list.bullet.clipboard")
+        HStack(spacing: Theme.Space.xs) {
+            Button(action: onToggleExpand) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Theme.textTertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: expanded)
+                        .frame(width: 12, height: 12)
+
+                    Text("后台运行与终端")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    statusSummary
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "收起后台运行与终端" : "展开后台运行与终端")
+            .accessibilityLabel("后台运行与终端，\(expanded ? "已展开" : "已折叠")")
+
+            Menu {
+                Button(action: onNewLocalTerminal) {
+                    Label(canLaunchLocalAgent ? "新建本地终端" : "新建终端", systemImage: "terminal")
+                }
+                Button(action: onLaunchAntigravity) {
+                    Label("启动 Antigravity", systemImage: "sparkles")
+                }
+                .disabled(!canLaunchLocalAgent)
+                Button(action: onLaunchAxisClaude) {
+                    Label("启动 axis-claude", systemImage: "cpu")
+                }
+                .disabled(!canLaunchLocalAgent)
+                Divider()
+                Button(action: onNewGroup) {
+                    Label("新建分组…", systemImage: "folder.badge.plus")
+                }
+                Button(action: onToggleFilter) {
+                    Label(filterActive ? "收起终端筛选" : "筛选终端", systemImage: "magnifyingglass")
+                }
+            } label: {
+                Image(systemName: "plus")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.onBrand)
-                    .frame(width: 22, height: 22)
-                    .background(Theme.brand, in: RoundedRectangle(cornerRadius: 6))
-                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    Text("我的工作").font(Theme.Font.rowTitle).foregroundStyle(Theme.textPrimary).lineLimit(1)
-                    Group {
-                        if subtitle.attention {
-                            Text(subtitle.text).foregroundStyle(Theme.Status.attention)
-                        } else if sa.openTasks.isEmpty {
-                            Text(subtitle.text).foregroundStyle(.tertiary)
-                        } else {
-                            Text(subtitle.text).foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(Theme.Font.rowSubtitle)
-                    .lineLimit(1)
-                }
-                Spacer(minLength: Theme.Space.xs)
-                ZStack(alignment: .center) {
-                    if needs > 0 {
-                        Text("\(needs)")
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .contentTransition(.numericText())
-                            .foregroundStyle(Color.white)
-                            .frame(minWidth: 16, minHeight: 16)
-                            .background(Theme.Status.attention, in: Capsule())
-                            .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: needs)
-                    } else if routerBusy {
-                        EqualizerBars(animated: !reduceMotion, tint: Theme.brand)
-                    }
-                }
-                .frame(width: 18, alignment: .center)
+                    .foregroundStyle(hovered ? Theme.textPrimary : Theme.textTertiary)
+                    .frame(width: 24, height: 24)
+                    .background(hovered ? Theme.surface2 : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
             }
-            .padding(.vertical, Theme.Space.xxs)
-            .background {
-                if active {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Theme.surface2)
-                        .padding(.horizontal, -6)
-                        .padding(.vertical, -3)
-                } else if hovered {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Theme.surface2.opacity(0.55))
-                        .padding(.horizontal, -6)
-                        .padding(.vertical, -3)
-                }
-            }
-            .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: hovered)
-            .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: active)
-            .contentShape(Rectangle())
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("新建终端、新建分组或筛选终端")
+            .accessibilityLabel("终端操作菜单")
         }
-        .buttonStyle(PaperPressButtonStyle(cornerRadius: 6))
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .frame(height: 36)
+        .background(hovered ? Theme.surface2.opacity(0.35) : Color.clear)
+        .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: hovered)
         .onHover { hovered = $0 }
-        .help("我的工作：清单、内嵌主管终端与知识库，需要你的事在最上面")
-        .accessibilityElement(children: .ignore)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("我的工作，\(subtitle.text)\(routerBusy ? "，主管处理中" : "")")
-        .accessibilityAction { appModel.openWorklist() }
+    }
+
+    @ViewBuilder
+    private var statusSummary: some View {
+        HStack(spacing: 5) {
+            if attentionCount > 0 {
+                AttentionBell(animated: !reduceMotion, tint: Theme.Status.attention)
+            }
+            if workingCount > 0 {
+                Text("\(workingCount) 运行中")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                EqualizerBars(animated: !reduceMotion, tint: Theme.brand)
+            } else if attentionCount == 0 && totalCount > 0 {
+                Text("\(totalCount)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(Theme.textTertiary)
+            }
+        }
     }
 }
 
@@ -1146,7 +1563,7 @@ private struct Bars: View {
         .frame(width: 12, height: 12, alignment: .center)
         .onAppear {
             guard animated else { return }
-            withAnimation(Theme.Motion.equalizer) { up = true }
+            Theme.Motion.run(Theme.Motion.equalizer, reduceMotion: !animated) { up = true }
         }
         .accessibilityHidden(true)
     }

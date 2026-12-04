@@ -162,8 +162,23 @@ final class WebWorkbenchAPI {
         case ("POST", 2, "terminals") where sub[1] == "input":
             return await handleTerminalInput(req)
 
+        case ("POST", 2, "input") where sub[1] == "upload":
+            return handleInputUpload(req)
+
+        case ("GET", 2, "router") where sub[1] == "live":
+            return await handleRouterLive()
+
         case ("POST", 2, "router") where sub[1] == "send":
             return await handleRouterSend(req)
+
+        case ("POST", 2, "router") where sub[1] == "cancel":
+            return await handleRouterCancel()
+
+        case ("POST", 2, "router") where sub[1] == "dismiss-reply":
+            return await handleRouterDismissReply()
+
+        case ("POST", 2, "router") where sub[1] == "promote-reply":
+            return await handleRouterPromoteReply(req)
 
         case ("POST", 2, "router") where sub[1] == "restart":
             return await handleRouterRestart()
@@ -280,12 +295,15 @@ final class WebWorkbenchAPI {
         let machine = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let hasOnline = sa.org.registered || sa.tasks.contains { !($0.task.origin ?? "").isEmpty }
 
+        let directReplyVal: Any = sa.lastDirectReply.map(Self.serializeDirectReply) ?? NSNull()
         let routerObj: [String: Any] = [
             "session": sa.routerSession ?? NSNull(),
             "is_live": sa.routerSession != nil,
-            "is_busy": sa.routerBusy,
+            "is_busy": sa.routerBusy || sa.sendingToRouter,
+            "sending": sa.sendingToRouter,
             "activity_line": sa.routerActivityLine,
             "default_dir": appModel.routerDirectory,
+            "direct_reply": directReplyVal,
         ]
         let rolesArr: [[String: Any]] = sa.roles.map { r in
             [
@@ -318,6 +336,7 @@ final class WebWorkbenchAPI {
             "unindexed_done_count": sa.unindexedDoneCount,
             "knowledge_refining": sa.knowledgeRefining,
             "router": routerObj,
+            "direct_reply": directReplyVal,
             "roles": rolesArr,
             "workflows": workflowsArr,
             "workspaces": workspaces,
@@ -1078,17 +1097,215 @@ final class WebWorkbenchAPI {
         }
     }
 
+    private nonisolated static let maxInputUploadBytes = 15 * 1024 * 1024
+
+    private nonisolated func handleInputUpload(_ req: WebHTTPRequest) -> WebHTTPResponse {
+        // Base64 体积约为原始数据的 4/3，超过 22MB 的请求体可直接拒绝以防内存滥用
+        guard req.body.count <= 22 * 1024 * 1024 else {
+            return WebHTTPResponse.error("payload_too_large", "上传内容不能超过 15 MB", status: 413)
+        }
+        let obj = Self.parseJSONObject(req.body)
+        let rawBase64 = Self.stringValue(obj["data_base64"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawBase64.isEmpty else {
+            return WebHTTPResponse.error("bad_request", "请提供附件内容（data_base64）", status: 400)
+        }
+        let cleanBase64: String = {
+            if rawBase64.hasPrefix("data:"), let comma = rawBase64.firstIndex(of: ",") {
+                return String(rawBase64[rawBase64.index(after: comma)...])
+            }
+            return rawBase64
+        }()
+        guard let data = Data(base64Encoded: cleanBase64, options: [.ignoreUnknownCharacters]) else {
+            return WebHTTPResponse.error("bad_request", "附件 Base64 编码无效", status: 400)
+        }
+        guard data.count <= Self.maxInputUploadBytes else {
+            return WebHTTPResponse.error("payload_too_large", "单个附件不能超过 15 MB", status: 413)
+        }
+
+        let rawName = Self.stringValue(obj["name"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawKind = Self.stringValue(obj["kind"])?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let kind: InputAttachment.Kind = {
+            switch rawKind {
+            case "image": return .image
+            case "snippet": return .snippet
+            case "file": return .file
+            default:
+                let ext = (rawName as NSString).pathExtension.lowercased()
+                if ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp", "svg"].contains(ext) {
+                    return .image
+                }
+                return .file
+            }
+        }()
+        let fallbackName: String = {
+            switch kind {
+            case .image: return "paste.png"
+            case .snippet: return "snippet.txt"
+            case .file, .directory: return "upload.dat"
+            }
+        }()
+        let preferredName = rawName.isEmpty ? fallbackName : rawName
+
+        do {
+            let attachment = try InputPipeStore.stageData(data, preferredName: preferredName, kind: kind)
+            return WebHTTPResponse.json([
+                "ok": true,
+                "attachment": Self.serializeInputAttachment(attachment),
+            ])
+        } catch {
+            return WebHTTPResponse.error("upload_failed", "暂存附件失败：\(error)", status: 500)
+        }
+    }
+
+    private func handleRouterLive() -> WebHTTPResponse {
+        guard let appModel else {
+            return WebHTTPResponse.error("unavailable", "TFA 主应用未就绪", status: 503)
+        }
+        let sa = appModel.superagent
+        return WebHTTPResponse.json([
+            "ok": true,
+            "is_busy": sa.routerBusy || sa.sendingToRouter,
+            "sending": sa.sendingToRouter,
+            "activity_line": sa.routerActivityLine,
+            "direct_reply": sa.lastDirectReply.map(Self.serializeDirectReply) ?? NSNull(),
+        ])
+    }
+
+    private func handleRouterCancel() -> WebHTTPResponse {
+        guard let appModel else {
+            return WebHTTPResponse.error("unavailable", "TFA 主应用未就绪", status: 503)
+        }
+        appModel.superagent.cancelInputPipeline()
+        return WebHTTPResponse.json(["ok": true])
+    }
+
     private func handleRouterSend(_ req: WebHTTPRequest) async -> WebHTTPResponse {
         guard let appModel else {
             return WebHTTPResponse.error("unavailable", "TFA 主应用未就绪", status: 503)
         }
         let obj = Self.parseJSONObject(req.body)
-        let text = Self.stringValue(obj["text"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !text.isEmpty else {
-            return WebHTTPResponse.error("bad_request", "请输入要发给主管的内容", status: 400)
+        // 保留原始多行换行与代码块格式，仅用空白修剪做非空校验
+        let rawText = Self.stringValue(obj["text"]) ?? ""
+        let scope = Self.stringValue(obj["scope"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let autoAssign = Self.boolValue(obj["auto_assign"]) ?? false
+        let mode: InputRouteMode = {
+            guard let raw = Self.stringValue(obj["mode"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return .smart }
+            if let exact = InputRouteMode(rawValue: raw) { return exact }
+            switch raw.lowercased() {
+            case "smart": return .smart
+            case "quickanswer", "quick_answer": return .quickAnswer
+            case "splittask", "split_task": return .splitTask
+            case "terminal": return .terminal
+            default: return .smart
+            }
+        }()
+        let speedProfile: InputSpeedProfile = {
+            guard let raw = Self.stringValue(obj["speed_profile"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return .fastAgy }
+            if let exact = InputSpeedProfile(rawValue: raw) { return exact }
+            switch raw.lowercased() {
+            case "fastagy", "fast_agy": return .fastAgy
+            case "localaxis", "local_axis": return .localAxis
+            case "globalmodel", "global_model": return .globalModel
+            default: return .fastAgy
+            }
+        }()
+        let referencedTasks = Self.int64ArrayValue(obj["referenced_tasks"])
+        let rawAttachments = (obj["attachments"] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
+        let attachments: [InputAttachment] = rawAttachments.compactMap { dict in
+            guard let path = Self.stringValue(dict["path"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty else { return nil }
+            let id = Self.stringValue(dict["id"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawName = Self.stringValue(dict["name"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackName = (path as NSString).lastPathComponent
+            let kindRaw = Self.stringValue(dict["kind"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "file"
+            let kind = InputAttachment.Kind(rawValue: kindRaw) ?? .file
+            let byteCount = Self.int64Value(dict["byte_count"]) ?? 0
+            return InputAttachment(
+                id: id.isEmpty ? UUID().uuidString : id,
+                name: rawName.isEmpty ? (fallbackName.isEmpty ? "attachment" : fallbackName) : rawName,
+                path: path,
+                kind: kind,
+                byteCount: byteCount
+            )
         }
-        let res = await appModel.superagent.sendToEmbeddedRouter(text, routerDir: appModel.routerDirectory)
-        return WebHTTPResponse.json(["ok": res.ok, "message": res.message], status: res.ok ? 200 : 400)
+
+        let envelope = InputEnvelope(
+            text: rawText,
+            scope: scope,
+            referencedTasks: referencedTasks,
+            attachments: attachments,
+            autoAssign: autoAssign,
+            mode: mode,
+            speedProfile: speedProfile
+        )
+        guard envelope.hasContent else {
+            return WebHTTPResponse.error("bad_request", "请输入要发给主管的内容或添加附件", status: 400)
+        }
+
+        let knownProjects: [(name: String, path: String)] = WorkspaceStore.shared.projects
+            .filter { !$0.path.isEmpty }
+            .map { (name: $0.name, path: $0.path) }
+
+        let outcome = await appModel.superagent.submitInputPipeline(
+            envelope,
+            routerDir: appModel.routerDirectory,
+            knownProjects: knownProjects
+        )
+
+        var response: [String: Any] = [
+            "ok": outcome.ok,
+            "message": outcome.message,
+        ]
+        switch outcome.kind {
+        case .orgJoined:
+            response["kind"] = "org_joined"
+        case .quickAnswer(let reply):
+            response["kind"] = "quick_answer"
+            response["direct_reply"] = Self.serializeDirectReply(reply)
+        case .tasksCreated(let ids, let autoAssigned):
+            response["kind"] = "tasks_created"
+            response["task_ids"] = ids
+            response["auto_assigned"] = autoAssigned
+        case .attachedTicket(let tid):
+            response["kind"] = "attached_ticket"
+            response["ticket_id"] = tid
+        case .sentToTerminal:
+            response["kind"] = "sent_to_terminal"
+        case .failed:
+            response["kind"] = "failed"
+        }
+        return WebHTTPResponse.json(response, status: outcome.ok ? 200 : 400)
+    }
+
+    private func handleRouterDismissReply() -> WebHTTPResponse {
+        guard let appModel else {
+            return WebHTTPResponse.error("unavailable", "TFA 主应用未就绪", status: 503)
+        }
+        appModel.superagent.dismissDirectReply()
+        return WebHTTPResponse.json(["ok": true])
+    }
+
+    private func handleRouterPromoteReply(_ req: WebHTTPRequest) -> WebHTTPResponse {
+        guard let appModel else {
+            return WebHTTPResponse.error("unavailable", "TFA 主应用未就绪", status: 503)
+        }
+        let obj = Self.parseJSONObject(req.body)
+        let autoAssign = Self.boolValue(obj["auto_assign"]) ?? false
+        guard let reply = appModel.superagent.lastDirectReply else {
+            return WebHTTPResponse.json([
+                "ok": false,
+                "task_id": NSNull(),
+                "message": "当前没有可转为清单任务的速答内容",
+            ], status: 404)
+        }
+        let taskID = appModel.superagent.promoteDirectReplyToTask(reply, autoAssign: autoAssign)
+        let encodedTaskID: Any = taskID ?? NSNull()
+        return WebHTTPResponse.json([
+            "ok": taskID != nil,
+            "task_id": encodedTaskID,
+        ], status: taskID != nil ? 200 : 400)
     }
 
     private func handleRouterRestart() async -> WebHTTPResponse {
@@ -1436,9 +1653,36 @@ final class WebWorkbenchAPI {
         ]
     }
 
+    private nonisolated static func serializeDirectReply(_ reply: DirectSupervisorReply) -> [String: Any] {
+        [
+            "id": reply.id,
+            "question": reply.question,
+            "answer_markdown": reply.answerMarkdown,
+            "suggested_title": reply.suggestedTitle,
+            "suggested_items": reply.suggestedItems,
+            "scope": reply.scope,
+            "created_at": reply.createdAt,
+            "is_streaming": reply.isStreaming,
+        ]
+    }
+
+    private nonisolated static func serializeInputAttachment(_ att: InputAttachment) -> [String: Any] {
+        [
+            "id": att.id,
+            "name": att.name,
+            "path": att.path,
+            "kind": att.kind.rawValue,
+            "byte_count": att.byteCount,
+        ]
+    }
+
     private func computeSnapshotSignature(sa: SuperagentRuntime, workspaces: [String]) -> String {
+        let replySig: String = {
+            guard let r = sa.lastDirectReply else { return "" }
+            return "\(r.id):\(r.isStreaming ? 1 : 0):\(r.answerMarkdown.count)"
+        }()
         var parts: [String] = [
-            "R|\(sa.routerSession ?? "")|\(sa.routerBusy ? 1 : 0)|\(sa.routerActivityLine)",
+            "R|\(sa.routerSession ?? "")|\((sa.routerBusy || sa.sendingToRouter) ? 1 : 0)|\(sa.sendingToRouter ? 1 : 0)|\(sa.routerActivityLine)|\(replySig)",
             "M|\(sa.interruptionsToday)|\(sa.unindexedDoneCount)|\(sa.knowledgeRefining ? 1 : 0)|\(sa.org.registered ? 1 : 0)",
             "W|\(workspaces.joined(separator: ","))",
         ]

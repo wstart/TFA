@@ -6,7 +6,14 @@ import SuperagentCore
 // 需要你 / 待分配 / 进行中 / 待领取 / 已完成，空分区不显示；琥珀只出现在需要你的地方（注意事项 A-04）；行点击在同一面板内推入任务卡（F-06）。
 // 人能看到的概念只有：任务、清单项、谁来做、工作流、需要你（A-03）。
 
-/// 详情区的「我的工作」：`appModel.worklistTaskID` 为 nil 时在 清单 / 主管 / 知识库 三栏间切换，否则显示那张任务卡（同一面板内推入，带返回）。
+/// 记录每个 `AppModel` 实例最近消费过的 `newTaskPulse`，确保无论 `WorklistView` 已挂载还是刚从其他面板切入挂载，
+/// 点击侧栏「+ 新建任务」或按快捷键都能精确弹出一次新建任务弹窗，而普通切回清单不会误弹。
+@MainActor
+private enum NewTaskPulseTracker {
+    static var lastHandled: [ObjectIdentifier: Int] = [:]
+}
+
+/// 详情区的「我的工作」：`appModel.worklistTaskID` 为 nil 时在 清单 / 主管对话 / 知识库 间切换，否则显示那张任务卡（同一面板内推入，带返回）。
 struct WorklistView: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -39,182 +46,228 @@ struct WorklistView: View {
 
     var body: some View {
         let sa = appModel.superagent
-        VStack(spacing: 0) {
-            if let id = appModel.worklistTaskID {
-                VStack(spacing: 0) {
-                    ToolHeaderBar(icon: "list.bullet.clipboard", title: "任务 A-\(id)",
-                                  subtitle: sa.task(id)?.headerStatus(now: Date()) ?? "找不到该任务。", leading: {
-                        Button {
-                            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
-                                appModel.worklistTaskID = nil
-                            }
-                        } label: {
-                            Label("我的工作", systemImage: "chevron.left")
-                                .font(Theme.Font.headerTitle)
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                        .buttonStyle(PaperPressButtonStyle(hoverWash: true))
-                        .help("回到我的工作")
-                        .accessibilityLabel("返回我的工作")
-                        .keyboardShortcut("[", modifiers: .command)
-                    }, trailing: {
-                        WebWorkbenchHeaderButton()
-                    })
-                    if let tv = sa.task(id) {
-                        TaskCard(view: tv, assign: { assigning = tv })
-                            .id(tv.id)
-                    } else {
-                        VStack(spacing: Theme.Space.lg) {
-                            Text("找不到任务 A-\(id)，可能已删除或尚未同步。")
-                                .font(Theme.Font.emptyBody)
-                                .foregroundStyle(Theme.textTertiary)
-                            Button("回到我的工作") {
-                                Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
-                                    appModel.worklistTaskID = nil
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+        lifecycleTrackedBody
+            .sheet(isPresented: $showingNewTask, onDismiss: {
+                activeSeed = nil
+                // 若建单时未自动完成分配（未勾选或需手选目录），再弹「谁来做」（需求文档 §9.1）。
+                if let id = pendingAssign {
+                    pendingAssign = nil
+                    if let tv = sa.task(id), tv.unassignedCount > 0 { assigning = tv }
                 }
-                .transition(.opacity)
-            } else {
-                let tab = appModel.worklistTab
-                WorklistHeader(empty: sa.loaded && sa.tasks.isEmpty && holds.isEmpty) {
-                    if tab != .router {
-                        let inKB = tab == .knowledge
-                        if searching {
-                            TextField(inKB ? "搜索知识库" : "搜索任务", text: $search)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 180)
-                                .focused($searchFieldFocused)
-                                .onExitCommand {
-                                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                                        searching = false
-                                        search = ""
-                                        searchFieldFocused = false
-                                    }
-                                }
-                                .accessibilityLabel(inKB ? "搜索知识库" : "搜索任务")
-                                .transition(Theme.Motion.reveal(edge: .trailing, reduceMotion: reduceMotion))
-                        }
-                        Button {
-                            Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                                searching.toggle()
-                                if searching {
-                                    DispatchQueue.main.async { searchFieldFocused = true }
-                                } else {
-                                    search = ""
-                                    searchFieldFocused = false
-                                }
-                            }
-                        } label: {
-                            Image(systemName: searching ? "xmark" : "magnifyingglass")
-                                .contentTransition(.symbolEffect(.replace))
-                        }
-                        .help(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
-                        .accessibilityLabel(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
-                    }
-                    if tab == .knowledge {
-                        Button {
-                            showingNewKnowledge = true
-                        } label: {
-                            Label("经验", systemImage: "plus")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .help("手动沉淀一条项目经验或避坑指南")
-                        .accessibilityLabel("记一条经验")
-                    } else {
-                        Button {
-                            activeSeed = nil
-                            showingNewTask = true
-                        } label: {
-                            Label("任务", systemImage: "plus")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .help("新建任务")
-                        .accessibilityLabel("新建任务")
-                    }
-                    WebWorkbenchHeaderButton()
-                    Button {
-                        appModel.openWorklistSettings()
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .help("设置：主管终端、组织、工作流、角色、规则、定时任务、记录")
-                    .accessibilityLabel("清单设置")
+            }) {
+                NewTaskSheet(seed: activeSeed) { id in
+                    appModel.worklistTaskID = id
+                    pendingAssign = id
                 }
-                switch tab {
-                case .tasks:
-                    list
-                        .transition(.opacity)
-                case .router:
-                    EmbeddedRouterTerminalView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                case .knowledge:
-                    KnowledgeBrowserView(search: search, showingNewEntry: $showingNewKnowledge)
-                        .transition(.opacity)
+                .environment(appModel)
+            }
+            .sheet(item: $assigning, onDismiss: { assignFocus = nil }) { tv in
+                AssignSheet(view: tv, roles: sa.roles, focusOrd: assignFocus).environment(appModel)
+            }
+            .sheet(item: $finishing) { tv in
+                TaskFinishSheet(taskID: tv.id).environment(appModel)
+            }
+    }
+
+    private var lifecycleTrackedBody: some View {
+        let sa = appModel.superagent
+        return pulseTrackedBody
+            .onAppear {
+                previousTasks = sa.tasks
+                syncProjectFromAppModel()
+                consumeNewTaskSeed()
+                consumeNewTaskPulse()
+            }
+            .onChange(of: sa.tasks) { old, _ in previousTasks = old }
+            .onChange(of: sa.actionEchoes) { old, new in updateHolds(old: old, new: new) }
+            .onChange(of: appModel.worklistProjectFilter) { _, _ in syncProjectFromAppModel() }
+            .onChange(of: project) { _, newValue in
+                if appModel.worklistProjectFilter != newValue {
+                    appModel.worklistProjectFilter = newValue
                 }
             }
-        }
-        .background(Theme.canvas)
-        // 挂在整页上，不挂在清单上：任务卡开着的时候回声到期也要放开停住的行，否则它会一直钉在旧分区里。
-        .onAppear {
-            previousTasks = sa.tasks
-            consumeNewTaskSeed()
-        }
-        .onChange(of: sa.tasks) { old, _ in previousTasks = old }
-        .onChange(of: sa.actionEchoes) { old, new in updateHolds(old: old, new: new) }
-        .onChange(of: appModel.newTaskSeed) { _, _ in consumeNewTaskSeed() }
-        .onChange(of: appModel.worklistTab) { _, tab in
-            if tab == .router {
-                searching = false
-                search = ""
+            .onChange(of: originFilter) { _, newValue in
+                if newValue == .online {
+                    project = nil
+                    if appModel.worklistProjectFilter != nil {
+                        appModel.worklistProjectFilter = nil
+                    }
+                } else {
+                    onlineOrigin = nil
+                }
             }
-            appModel.syncEmbeddedRouterViewing()
-        }
-        .onChange(of: appModel.worklistTaskID) { _, _ in
-            appModel.syncEmbeddedRouterViewing()
-        }
-        .onChange(of: appModel.worklistSearchTogglePulse) { _, _ in
-            guard appModel.worklistTaskID == nil, appModel.worklistTab != .router else { return }
-            Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                if searching {
+    }
+
+    private var pulseTrackedBody: some View {
+        contentStack
+            .background(Theme.canvas)
+            .onChange(of: appModel.newTaskSeed) { _, _ in consumeNewTaskSeed() }
+            .onChange(of: appModel.newTaskPulse) { _, _ in consumeNewTaskPulse() }
+            .onChange(of: appModel.worklistTab) { _, tab in
+                if tab == .router {
                     searching = false
                     search = ""
-                    searchFieldFocused = false
-                } else {
-                    searching = true
-                    DispatchQueue.main.async { searchFieldFocused = true }
+                }
+                appModel.syncEmbeddedRouterViewing()
+            }
+            .onChange(of: appModel.worklistTaskID) { _, _ in
+                appModel.syncEmbeddedRouterViewing()
+            }
+            .onChange(of: appModel.routerInputFocusPulse) { _, _ in
+                guard appModel.worklistTaskID == nil, appModel.worklistTab == .tasks else { return }
+                if appModel.worklistNavFocus != .active {
+                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                        appModel.worklistNavFocus = .active
+                    }
+                    DispatchQueue.main.async {
+                        appModel.routerInputFocusPulse += 1
+                    }
                 }
             }
-        }
-        .onChange(of: originFilter) { _, newValue in
-            if newValue == .online {
-                project = nil
+            .onChange(of: appModel.worklistSearchTogglePulse) { _, _ in
+                guard appModel.worklistTaskID == nil, appModel.worklistTab != .router else { return }
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    if searching {
+                        searching = false
+                        search = ""
+                        searchFieldFocused = false
+                    } else {
+                        searching = true
+                        DispatchQueue.main.async { searchFieldFocused = true }
+                    }
+                }
+            }
+    }
+
+    private var contentStack: some View {
+        VStack(spacing: 0) {
+            if let id = appModel.worklistTaskID {
+                taskDetailContent(id: id)
+                    .transition(.opacity)
             } else {
-                onlineOrigin = nil
+                tabRootContent
             }
         }
-        .sheet(isPresented: $showingNewTask, onDismiss: {
-            activeSeed = nil
-            // 若建单时未自动完成分配（未勾选或需手选目录），再弹「谁来做」（需求文档 §9.1）。
-            if let id = pendingAssign {
-                pendingAssign = nil
-                if let tv = sa.task(id), tv.unassignedCount > 0 { assigning = tv }
+    }
+
+    private func taskDetailContent(id: Int64) -> some View {
+        let sa = appModel.superagent
+        return VStack(spacing: 0) {
+            ToolHeaderBar(icon: "list.bullet.clipboard", title: "任务 A-\(id)",
+                          subtitle: sa.task(id)?.headerStatus(now: Date()) ?? "找不到该任务。", leading: {
+                Button {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        appModel.worklistTaskID = nil
+                    }
+                } label: {
+                    Label("我的工作", systemImage: "chevron.left")
+                        .font(Theme.Font.headerTitle)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true))
+                .help("回到我的工作")
+                .accessibilityLabel("返回我的工作")
+                .keyboardShortcut("[", modifiers: .command)
+            }, trailing: {
+                WebWorkbenchHeaderButton()
+            })
+            if let tv = sa.task(id) {
+                TaskCard(view: tv, assign: { assigning = tv })
+                    .id(tv.id)
+            } else {
+                VStack(spacing: Theme.Space.lg) {
+                    Text("找不到任务 A-\(id)，可能已删除或尚未同步。")
+                        .font(Theme.Font.emptyBody)
+                        .foregroundStyle(Theme.textTertiary)
+                    Button("回到我的工作") {
+                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                            appModel.worklistTaskID = nil
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }) {
-            NewTaskSheet(seed: activeSeed) { id in
-                appModel.worklistTaskID = id
-                pendingAssign = id
+        }
+    }
+
+    @ViewBuilder
+    private var tabRootContent: some View {
+        let sa = appModel.superagent
+        let tab = appModel.worklistTab
+        WorklistHeader(empty: sa.loaded && sa.tasks.isEmpty && holds.isEmpty) {
+            if tab != .router {
+                let inKB = tab == .knowledge
+                if searching {
+                    TextField(inKB ? "搜索知识库" : "搜索任务", text: $search)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 180)
+                        .focused($searchFieldFocused)
+                        .onExitCommand {
+                            Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                                searching = false
+                                search = ""
+                                searchFieldFocused = false
+                            }
+                        }
+                        .accessibilityLabel(inKB ? "搜索知识库" : "搜索任务")
+                        .transition(Theme.Motion.reveal(edge: .trailing, reduceMotion: reduceMotion))
+                }
+                Button {
+                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                        searching.toggle()
+                        if searching {
+                            DispatchQueue.main.async { searchFieldFocused = true }
+                        } else {
+                            search = ""
+                            searchFieldFocused = false
+                        }
+                    }
+                } label: {
+                    Image(systemName: searching ? "xmark" : "magnifyingglass")
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .help(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
+                .accessibilityLabel(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
             }
-            .environment(appModel)
+            if tab == .knowledge {
+                Button {
+                    showingNewKnowledge = true
+                } label: {
+                    Label("经验", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .help("手动沉淀一条项目经验或避坑指南")
+                .accessibilityLabel("记一条经验")
+            } else {
+                Button {
+                    activeSeed = nil
+                    showingNewTask = true
+                } label: {
+                    Label("任务", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .help("新建任务")
+                .accessibilityLabel("新建任务")
+            }
+            WebWorkbenchHeaderButton()
+            Button {
+                appModel.openWorklistSettings()
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .help("设置：主管终端、组织、工作流、角色、规则、定时任务、记录")
+            .accessibilityLabel("清单设置")
         }
-        .sheet(item: $assigning, onDismiss: { assignFocus = nil }) { tv in
-            AssignSheet(view: tv, roles: sa.roles, focusOrd: assignFocus).environment(appModel)
-        }
-        .sheet(item: $finishing) { tv in
-            TaskFinishSheet(taskID: tv.id).environment(appModel)
+        switch tab {
+        case .tasks:
+            list
+                .transition(.opacity)
+        case .router:
+            EmbeddedRouterTerminalView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .knowledge:
+            KnowledgeBrowserView(search: search, showingNewEntry: $showingNewKnowledge)
+                .transition(.opacity)
         }
     }
 
@@ -222,6 +275,7 @@ struct WorklistView: View {
 
     private var list: some View {
         let sa = appModel.superagent
+        let navFocus = appModel.worklistNavFocus
         let activeProject = originFilter == .online ? nil : project
         let activeOnlineOrigin = originFilter == .online ? onlineOrigin : nil
         let sections = WorklistSections.make(
@@ -230,7 +284,8 @@ struct WorklistView: View {
             project: activeProject,
             search: search,
             originFilter: originFilter,
-            onlineOrigin: activeOnlineOrigin
+            onlineOrigin: activeOnlineOrigin,
+            doneLimit: navFocus == .done ? nil : 30
         ).holding(holds)
         let originCounts = WorklistSections.originCounts(sa.tasks)
         let hasOnlineContext = sa.org.registered || originCounts.online > 0 || originFilter != .all
@@ -246,7 +301,13 @@ struct WorklistView: View {
             onlineOrigins.append(sa.org.settings.serverURL)
             onlineOrigins.sort()
         }
-        let order = sections.orderedIDs(showDone: showDone)
+        let order: [Int64] = {
+            switch navFocus {
+            case .inbox: return sections.needsYou.map(\.id)
+            case .active: return sections.orderedIDs(showDone: showDone)
+            case .done: return sections.done.map(\.id)
+            }
+        }()
         let compact = width < 720, wide = width >= 900
         return ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
@@ -266,11 +327,9 @@ struct WorklistView: View {
                     // 首个快照还没到：什么都不画，免得空态闪一下（Pass 2）。
                     EmptyView()
                 } else {
-                    EmbeddedRouterBar(onManualNewTask: { activeSeed = nil; showingNewTask = true })
-                    if sa.tasks.isEmpty && holds.isEmpty {
-                        emptyState
-                    } else {
-                        if !sa.tasks.isEmpty || originFilter != .all || filter != .all || project != nil || onlineOrigin != nil {
+                    switch navFocus {
+                    case .inbox:
+                        if !sa.tasksNeedingYou.isEmpty || hasActiveFilter {
                             FilterRow(
                                 originFilter: $originFilter,
                                 originCounts: originCounts,
@@ -286,27 +345,87 @@ struct WorklistView: View {
                                 onReset: { resetFilters() }
                             )
                         }
-                        if sections.isEmpty {
-                            if originFilter == .online && originCounts.online == 0 {
-                                onlineEmptyState
-                            } else if originFilter == .local && originCounts.local == 0 {
-                                empty("当前没有本地项目任务。")
-                            } else {
-                                filteredEmptyState
-                            }
+                        if !sections.needsYou.isEmpty {
+                            let count = sections.counts[.needsYou] ?? sections.needsYou.count
+                            section(.needsYou, sections.needsYou, count: count, order: order, wide: wide, compact: compact,
+                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                        } else {
+                            inboxEmptyState(
+                                hasActiveFilter: hasActiveFilter,
+                                globalNeedsCount: sa.tasksNeedingYou.count,
+                                openCount: sa.openTasks.count
+                            )
                         }
-                        ForEach(WorklistSections.Kind.allCases, id: \.self) { kind in
-                            let tasks = sections[kind]
-                            if !tasks.isEmpty {
-                                let count = sections.counts[kind] ?? tasks.count
-                                if kind == .done {
-                                    doneSection(tasks, count: count, order: order, wide: wide, compact: compact,
-                                                hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+
+                    case .active:
+                        EmbeddedRouterBar(onManualNewTask: { activeSeed = nil; showingNewTask = true })
+                        if sa.tasks.isEmpty && holds.isEmpty {
+                            emptyState
+                        } else {
+                            if !sa.tasks.isEmpty || originFilter != .all || filter != .all || project != nil || onlineOrigin != nil {
+                                FilterRow(
+                                    originFilter: $originFilter,
+                                    originCounts: originCounts,
+                                    hasOnlineContext: hasOnlineContext,
+                                    onlineOrigin: $onlineOrigin,
+                                    onlineOrigins: onlineOrigins,
+                                    orgRegistered: sa.org.registered,
+                                    orgName: { sa.org.organizationName(for: $0) },
+                                    filter: $filter,
+                                    project: $project,
+                                    projects: projects,
+                                    hasActiveFilter: hasActiveFilter,
+                                    onReset: { resetFilters() }
+                                )
+                            }
+                            if sections.isEmpty {
+                                if originFilter == .online && originCounts.online == 0 {
+                                    onlineEmptyState
+                                } else if originFilter == .local && originCounts.local == 0 {
+                                    empty("当前没有本地项目任务。")
                                 } else {
-                                    section(kind, tasks, count: count, order: order, wide: wide, compact: compact,
-                                            hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                    filteredEmptyState
                                 }
                             }
+                            ForEach(WorklistSections.Kind.allCases, id: \.self) { kind in
+                                let tasks = sections[kind]
+                                if !tasks.isEmpty {
+                                    let count = sections.counts[kind] ?? tasks.count
+                                    if kind == .done {
+                                        doneSection(tasks, count: count, order: order, wide: wide, compact: compact,
+                                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                    } else {
+                                        section(kind, tasks, count: count, order: order, wide: wide, compact: compact,
+                                                hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                    }
+                                }
+                            }
+                        }
+
+                    case .done:
+                        let anyClosed = sa.tasks.contains { !$0.task.isOpen }
+                        if anyClosed || hasActiveFilter {
+                            FilterRow(
+                                originFilter: $originFilter,
+                                originCounts: originCounts,
+                                hasOnlineContext: hasOnlineContext,
+                                onlineOrigin: $onlineOrigin,
+                                onlineOrigins: onlineOrigins,
+                                orgRegistered: sa.org.registered,
+                                orgName: { sa.org.organizationName(for: $0) },
+                                filter: $filter,
+                                project: $project,
+                                projects: projects,
+                                hasActiveFilter: hasActiveFilter,
+                                onReset: { resetFilters() }
+                            )
+                        }
+                        if !sections.done.isEmpty {
+                            let count = sections.counts[.done] ?? sections.done.count
+                            section(.done, sections.done, count: count, order: order, wide: wide, compact: compact,
+                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                        } else {
+                            doneEmptyState(hasActiveFilter: hasActiveFilter && anyClosed)
                         }
                     }
                 }
@@ -327,13 +446,15 @@ struct WorklistView: View {
         let sa = appModel.superagent
         let activeProject = originFilter == .online ? nil : project
         let activeOnlineOrigin = originFilter == .online ? onlineOrigin : nil
+        let limit: Int? = appModel.worklistNavFocus == .done ? nil : 30
         let before = WorklistSections.make(
             previousTasks,
             filter: filter,
             project: activeProject,
             search: search,
             originFilter: originFilter,
-            onlineOrigin: activeOnlineOrigin
+            onlineOrigin: activeOnlineOrigin,
+            doneLimit: limit
         )
         let current = WorklistSections.make(
             sa.tasks,
@@ -341,7 +462,8 @@ struct WorklistView: View {
             project: activeProject,
             search: search,
             originFilter: originFilter,
-            onlineOrigin: activeOnlineOrigin
+            onlineOrigin: activeOnlineOrigin,
+            doneLimit: limit
         )
         for id in new.keys where old[id] == nil && holds[id] == nil {
             guard let place = before.placement(of: id) ?? current.placement(of: id),
@@ -432,9 +554,77 @@ struct WorklistView: View {
             originFilter = .all
             onlineOrigin = nil
             project = nil
+            appModel.worklistProjectFilter = nil
             filter = .all
             search = ""
         }
+    }
+
+    /// 「需要你」收件箱清空态：清爽告知无需拍板，支持一键切回全部工作或重置筛选。
+    private func inboxEmptyState(hasActiveFilter: Bool, globalNeedsCount: Int, openCount: Int) -> some View {
+        VStack(spacing: Theme.Space.md) {
+            Image(systemName: "checkmark.seal")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(hasActiveFilter && globalNeedsCount > 0 ? Theme.textTertiary : Theme.Status.positive)
+                .accessibilityHidden(true)
+
+            Text("当前没有需要你拍板的事")
+                .font(Theme.Font.headerTitle)
+                .foregroundStyle(Theme.textPrimary)
+
+            Text(
+                hasActiveFilter && globalNeedsCount > 0
+                    ? "当前筛选范围下没有待你决定的事项；其他范围还有 \(globalNeedsCount) 件需要你。"
+                    : (openCount > 0
+                        ? "后台 \(openCount) 项任务正在自动推进，遇到需要你决定的节点会第一时间出现在这里。"
+                        : "后台任务正在自动推进，遇到需要你决定的节点会第一时间出现在这里。")
+            )
+            .font(Theme.Font.emptyBody)
+            .foregroundStyle(Theme.textTertiary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 460)
+
+            HStack(spacing: Theme.Space.sm) {
+                if hasActiveFilter && globalNeedsCount > 0 {
+                    Button("重置筛选") { resetFilters() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                }
+                Button("查看全部工作") {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        appModel.selectWorklistFocus(.active)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+            }
+            .padding(.top, Theme.Space.xxs)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Theme.Space.xxxl)
+    }
+
+    /// 「已完成」平铺视图空态。
+    private func doneEmptyState(hasActiveFilter: Bool) -> some View {
+        VStack(spacing: Theme.Space.md) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(Theme.textTertiary)
+                .accessibilityHidden(true)
+
+            Text("还没有已完成的归档任务")
+                .font(Theme.Font.emptyBody)
+                .foregroundStyle(Theme.textTertiary)
+                .multilineTextAlignment(.center)
+
+            if hasActiveFilter {
+                Button("重置筛选") { resetFilters() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Theme.Space.xxxl)
     }
 
     /// 空态（上方已常驻 `EmbeddedRouterBar`，这里给出简洁指引与可选的组织连接入口）。
@@ -499,17 +689,9 @@ struct WorklistView: View {
             Text("这个筛选下没有任务。")
                 .font(Theme.Font.emptyBody)
                 .foregroundStyle(Theme.textTertiary)
-            Button("重置筛选") {
-                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                    originFilter = .all
-                    onlineOrigin = nil
-                    project = nil
-                    filter = .all
-                    search = ""
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            Button("重置筛选") { resetFilters() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, Theme.Space.xxxl)
@@ -523,6 +705,25 @@ struct WorklistView: View {
             .padding(.vertical, Theme.Space.xxxl)
     }
 
+    private func syncProjectFromAppModel() {
+        let target = appModel.worklistProjectFilter
+        if target != nil && originFilter == .online {
+            originFilter = .all
+        }
+        if project != target {
+            project = target
+        }
+    }
+
+    private func consumeNewTaskPulse() {
+        let id = ObjectIdentifier(appModel)
+        let last = NewTaskPulseTracker.lastHandled[id] ?? 0
+        guard appModel.newTaskPulse != last else { return }
+        NewTaskPulseTracker.lastHandled[id] = appModel.newTaskPulse
+        activeSeed = nil
+        showingNewTask = true
+    }
+
     private func consumeNewTaskSeed() {
         guard let seed = appModel.newTaskSeed else { return }
         activeSeed = seed
@@ -534,20 +735,26 @@ struct WorklistView: View {
 
 // MARK: - 页头
 
-/// 清单页头（Pass 1）：和 `ToolHeaderBar` 同一套排版——侧栏开关、图标 + 标题、右侧小控件——但标题下不是宣言，而是一行可带按钮的
-/// meta：「主管 运行中 · 今天打扰 0 / 8」；主管没开就是「主管 未启动」+ 小「启动」；超预算时打扰那段加重；空态下不显示打扰数（Pass 2）。
 /// Unified 44pt single-row header for「我的工作」, sharing the exact Y=44pt bottom hairline and vertical
 /// center axis with `SidebarHeader`, `ToolHeaderBar`, and `ActiveTerminalHeader`.
+/// Centers on `清单` & `知识库`, keeps a lightweight「主管终端」entry on the trailing side, and shows
+///「主管对话」with a one-click「返回清单」button when `tab == .router`.
 private struct WorklistHeader<Trailing: View>: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let empty: Bool
     @ViewBuilder let trailing: () -> Trailing
 
     private var headerIcon: String {
         switch appModel.worklistTab {
-        case .tasks: return "list.bullet.clipboard"
-        case .router: return "terminal"
-        case .knowledge: return "books.vertical"
+        case .tasks:
+            switch appModel.worklistNavFocus {
+            case .inbox: return "tray.full"
+            case .active: return "list.bullet.clipboard"
+            case .done: return "checkmark.circle"
+            }
+        case .router: return "bubble.left.and.bubble.right"
+        case .knowledge: return "book.closed"
         }
     }
 
@@ -567,70 +774,137 @@ private struct WorklistHeader<Trailing: View>: View {
             }
             .buttonStyle(PaperPressButtonStyle(hoverWash: true))
             .help(appModel.sidebarCollapsed ? "显示侧栏 (⌘\\)" : "隐藏侧栏 (⌘\\)")
-            .accessibilityLabel(appModel.sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
+            .accessibilityLabel(appModel.sidebarCollapsed ? "显示侧栏" : "隐藏侧栏")
 
-            HStack(alignment: .center, spacing: 6) {
-                Image(systemName: headerIcon)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.brand)
-                Text("我的工作")
-                    .font(Theme.Font.headerTitle)
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-
-            SegmentedChoice(
-                selection: $model.worklistTab,
-                options: [
-                    (value: AppModel.WorklistTab.tasks, label: "清单"),
-                    (value: AppModel.WorklistTab.router, label: "主管"),
-                    (value: AppModel.WorklistTab.knowledge, label: kbTitle),
-                ],
-                dots: sa.routerBusy ? [.router] : []
-            )
-            .accessibilityLabel("切换清单、主管与知识库")
-
-            if sa.org.registered {
-                let orgTitle = sa.org.organizationName(for: sa.org.settings.serverURL)
+            if appModel.worklistTab == .router {
                 Button {
-                    appModel.openWorklistSettings(.org)
-                } label: {
-                    HStack(alignment: .center, spacing: 5) {
-                        Circle()
-                            .fill(sa.org.online ? Theme.Status.positive : Theme.Status.neutral)
-                            .frame(width: 6, height: 6)
-                        Image(systemName: "globe")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textTertiary)
-                        Text("\(orgTitle) · \(sa.org.online ? "在线" : "离线")")
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        appModel.worklistTab = .tasks
                     }
-                    .font(Theme.Font.headerMeta)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("返回清单")
+                            .font(.system(size: 12, weight: .medium))
+                    }
                     .foregroundStyle(Theme.textSecondary)
                     .padding(.horizontal, 8)
-                    .frame(height: 22)
+                    .frame(height: 24)
                     .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("返回工作清单")
+                .accessibilityLabel("返回清单")
+
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: headerIcon)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.brand)
+                    Text("主管对话")
+                        .font(Theme.Font.headerTitle)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            } else {
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: headerIcon)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.brand)
+                    Text("我的工作")
+                        .font(Theme.Font.headerTitle)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
+                    if appModel.worklistTab == .tasks && appModel.worklistNavFocus != .active {
+                        Text("· \(appModel.worklistNavFocus.title)")
+                            .font(Theme.Font.headerMeta)
+                            .foregroundStyle(Theme.textTertiary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+
+                SegmentedChoice(
+                    selection: $model.worklistTab,
+                    options: [
+                        (value: AppModel.WorklistTab.tasks, label: "清单"),
+                        (value: AppModel.WorklistTab.knowledge, label: kbTitle),
+                    ]
+                )
+                .accessibilityLabel("切换清单与知识库")
+
+                if sa.org.registered {
+                    let orgTitle = sa.org.organizationName(for: sa.org.settings.serverURL)
+                    Button {
+                        appModel.openWorklistSettings(.org)
+                    } label: {
+                        HStack(alignment: .center, spacing: 5) {
+                            Circle()
+                                .fill(sa.org.online ? Theme.Status.positive : Theme.Status.neutral)
+                                .frame(width: 6, height: 6)
+                            Image(systemName: "globe")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.textTertiary)
+                            Text("\(orgTitle) · \(sa.org.online ? "在线" : "离线")")
+                        }
+                        .font(Theme.Font.headerMeta)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(PaperPressButtonStyle())
+                    .help("线上组织同步状态：\(sa.org.statusText)（点击打开组织设置）")
+                    .accessibilityLabel("线上组织 \(orgTitle)，\(sa.org.online ? "在线" : "离线")")
+                }
+
+                if !empty && budget.over {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text("·").foregroundStyle(Theme.textTertiary).accessibilityHidden(true)
+                        Text(budget.text).monospacedDigit()
+                            .fontWeight(.semibold)
+                            .foregroundStyle(Theme.textPrimary)
+                    }
+                    .font(Theme.Font.headerMeta)
                     .lineLimit(1)
                 }
-                .buttonStyle(PaperPressButtonStyle())
-                .help("线上组织同步状态：\(sa.org.statusText)（点击打开组织设置）")
-                .accessibilityLabel("线上组织 \(orgTitle)，\(sa.org.online ? "在线" : "离线")")
-            }
-
-            if !empty && budget.over {
-                HStack(alignment: .center, spacing: 6) {
-                    Text("·").foregroundStyle(Theme.textTertiary).accessibilityHidden(true)
-                    Text(budget.text).monospacedDigit()
-                        .fontWeight(.semibold)
-                        .foregroundStyle(Theme.textPrimary)
-                }
-                .font(Theme.Font.headerMeta)
-                .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
             HStack(alignment: .center, spacing: Theme.Space.sm) {
+                if appModel.worklistTab != .router {
+                    Button {
+                        appModel.openRouter()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(
+                                    sa.routerBusy
+                                        ? Theme.Status.attention
+                                        : (sa.routerSession != nil ? Theme.Status.positive : Theme.Colors.pewter)
+                                )
+                                .frame(width: 6, height: 6)
+                            Text("主管终端")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                    .help(sa.routerSession != nil ? "打开主管对话终端" : "启动并打开主管对话终端")
+                    .accessibilityLabel("主管终端")
+                }
                 trailing()
                 AppearanceMenuButton()
             }
@@ -889,7 +1163,7 @@ struct WorklistSections: Equatable {
 
     static func make(_ tasks: [TaskView], filter: WorklistFilter = .all, project: String? = nil, search: String = "",
                      originFilter: WorklistOriginFilter = .all, onlineOrigin: String? = nil,
-                     now: Date = Date(), calendar: Calendar = .current) -> WorklistSections {
+                     now: Date = Date(), calendar: Calendar = .current, doneLimit: Int? = 30) -> WorklistSections {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var r = WorklistSections()
         for tv in tasks {
@@ -923,7 +1197,9 @@ struct WorklistSections: Equatable {
         r.unassigned.sort { $0.id > $1.id }
         r.claimable.sort { $0.id > $1.id }
         r.done.sort { $0.task.updatedAt > $1.task.updatedAt }
-        r.done = Array(r.done.prefix(30))
+        if let doneLimit {
+            r.done = Array(r.done.prefix(doneLimit))
+        }
         for kind in Kind.allCases { r.counts[kind] = r[kind].count }
         return r
     }

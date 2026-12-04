@@ -1128,8 +1128,10 @@ struct ItemSummarySheet: View {
 struct TicketArchiveSheet: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let ticketID: Int64
 
+    @State private var showLiveActivity = true
     @State private var showTerminalSnapshot = false
 
     private static let timeFmt: DateFormatter = {
@@ -1148,66 +1150,45 @@ struct TicketArchiveSheet: View {
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
             if let tv = ticketView {
                 let t = tv.ticket
-                let liveSession = appModel.hasLiveLocalTmuxSession(t.session)
+                let liveSession = !t.session.isEmpty && appModel.hasLiveLocalTmuxSession(t.session)
+                let hasReportFile: Bool = {
+                    guard let rp = t.reportPath, !rp.isEmpty else { return false }
+                    return FileManager.default.fileExists(atPath: rp)
+                }()
 
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text("工单 #\(t.id)")
-                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(Theme.textSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 4))
-                            Text(t.title)
-                                .font(Theme.Font.headerTitle)
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(2)
-                        }
-                        HStack(spacing: 8) {
-                            Text("角色：\(t.role)")
-                            Text("· 状态：\(tv.stage.label)")
-                            if let taskID = t.taskID {
-                                Button("所属任务 A-\(taskID)") {
-                                    dismiss()
-                                    appModel.openWorklist(task: taskID)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            if !t.branch.isEmpty {
-                                Text("· 分支 \(t.branch)").font(.caption.monospaced())
-                            }
-                        }
-                        .font(.caption)
-                        .foregroundStyle(Theme.textTertiary)
-                    }
-                    Spacer(minLength: 8)
-                    if let rp = t.reportPath, !rp.isEmpty, FileManager.default.fileExists(atPath: rp) {
-                        Button("打开报告附件") {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: rp))
-                        }
-                        .controlSize(.small)
-                    }
-                    if liveSession {
-                        Button("打开终端（\(t.session)）") {
-                            let id = t.id
-                            dismiss()
-                            appModel.goToTicket(id, forceTerminal: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    } else {
-                        Text("终端会话已关闭 · 已归档")
-                            .font(.caption)
-                            .foregroundStyle(Theme.textTertiary)
-                            .padding(.top, 4)
-                    }
+                headerSection(tv: tv, liveSession: liveSession)
+
+                if hasReportFile || t.isOpen || liveSession {
+                    quickActionsBar(tv: tv, sa: sa, liveSession: liveSession, hasReportFile: hasReportFile)
                 }
 
                 Hairline()
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        if liveSession && t.isOpen {
+                            liveActivityCard(tv: tv)
+                        }
+
+                        if tv.stage == .person(.answer), let question = t.attention, !question.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label("等你回答的问题", systemImage: "questionmark.bubble")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.Status.attention)
+                                Text(question)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Theme.Status.attention.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                                            .stroke(Theme.Status.attention.opacity(0.28), lineWidth: 1)
+                                    )
+                            }
+                        }
+
                         if !t.ack.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("开工确认").font(.caption.weight(.semibold)).foregroundStyle(Theme.textTertiary)
@@ -1222,7 +1203,7 @@ struct TicketArchiveSheet: View {
                             Text("保存的执行摘要 / 最终回报").font(.caption.weight(.semibold)).foregroundStyle(Theme.textTertiary)
                             Group {
                                 if t.reportSummary.isEmpty {
-                                    Text("（该工单未留下文字回报摘要）")
+                                    Text(t.isOpen ? "（工单仍在运行中，暂未提交阶段或最终文字回报）" : "（该工单未留下文字回报摘要）")
                                         .font(.system(size: 13))
                                         .foregroundStyle(Theme.textTertiary)
                                 } else {
@@ -1258,7 +1239,9 @@ struct TicketArchiveSheet: View {
                         if let archive, !archive.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 Button {
-                                    showTerminalSnapshot.toggle()
+                                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                        showTerminalSnapshot.toggle()
+                                    }
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "chevron.right")
@@ -1296,7 +1279,7 @@ struct TicketArchiveSheet: View {
                         }
                     }
                 }
-                .frame(maxHeight: 420)
+                .frame(maxHeight: 440)
             } else {
                 Text("找不到工单 #\(ticketID) 的记录。")
                     .foregroundStyle(Theme.textTertiary)
@@ -1310,6 +1293,269 @@ struct TicketArchiveSheet: View {
             }
         }
         .padding(Theme.Space.xl)
-        .frame(width: 640)
+        .frame(width: 660)
+    }
+
+    // MARK: - 顶部标题与状态徽标
+
+    private func headerSection(tv: TicketView, liveSession: Bool) -> some View {
+        let t = tv.ticket
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("工单 #\(t.id)")
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 5))
+
+                HStack(spacing: 4) {
+                    Image(systemName: tv.stage.symbol)
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(t.isOpen ? "实况 · \(tv.stage.label)" : tv.stage.label)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(tv.stage.tint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(tv.stage.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+
+                if !t.isOpen {
+                    Text(liveSession ? "会话保留 · 已结单" : "已归档")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.textTertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            Text(t.title)
+                .font(Theme.Font.headerTitle)
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(2)
+
+            HStack(spacing: 8) {
+                AssigneeChip(assignee: .agent(role: t.role))
+
+                if !t.branch.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9.5))
+                        Text(t.branch)
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                    .help(t.dir)
+                }
+
+                if let taskID = t.taskID {
+                    TaskChip(label: "A-\(taskID)") {
+                        dismiss()
+                        appModel.openWorklist(task: taskID)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if !liveSession {
+                    Text("终端会话已关闭 · 记录已归档")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textTertiary)
+                }
+            }
+        }
+    }
+
+    // MARK: - 快捷动作栏（报告 / 补充与重试 / 低调二级终端调试入口）
+
+    private func quickActionsBar(tv: TicketView, sa: SuperagentRuntime, liveSession: Bool, hasReportFile: Bool) -> some View {
+        let t = tv.ticket
+        let waitingAnswer = tv.stage == .person(.answer)
+
+        return HStack(alignment: .center, spacing: Theme.Space.sm) {
+            if hasReportFile, let rp = t.reportPath {
+                if waitingAnswer {
+                    Button {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: rp))
+                    } label: {
+                        Label("打开完整报告", systemImage: "doc.richtext")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(rp)
+                } else {
+                    Button {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: rp))
+                    } label: {
+                        Label("打开完整报告", systemImage: "doc.richtext")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .help(rp)
+                }
+            }
+
+            if t.isOpen {
+                if waitingAnswer {
+                    Button {
+                        let id = t.id
+                        dismiss()
+                        appModel.ticketFeedback = TicketFeedbackRequest(ticketID: id, kind: .answer)
+                    } label: {
+                        Label("回答问题…", systemImage: "text.bubble")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        let id = t.id
+                        dismiss()
+                        appModel.ticketFeedback = TicketFeedbackRequest(ticketID: id, kind: .add)
+                    } label: {
+                        Label("发补充说明…", systemImage: "plus.bubble")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button {
+                    sa.retry(t.id)
+                } label: {
+                    Label("重试", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("重新驱动工单 #\(t.id) 执行")
+            }
+
+            Spacer(minLength: 8)
+
+            if liveSession {
+                Button {
+                    let s = t.session
+                    dismiss()
+                    appModel.peekTerminal(sessionName: s)
+                } label: {
+                    Label("原位看终端", systemImage: "rectangle.bottomhalf.inset.filled")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("在当前页面底部拉开原位终端窥视窗（\(t.session)）")
+
+                Button {
+                    let s = t.session
+                    dismiss()
+                    appModel.activateSessionFullScreen(s)
+                } label: {
+                    Label("全屏终端", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("切换到全屏终端视图（\(t.session)）")
+            }
+        }
+    }
+
+    // MARK: - 实时终端最新动态预览小卡片
+
+    private func liveActivityCard(tv: TicketView) -> some View {
+        let t = tv.ticket
+        let isWorking = appModel.activity.isWorking(name: t.session)
+        let latestLine = appModel.activity.line(t.session)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        showLiveActivity.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                            .rotationEffect(.degrees(showLiveActivity ? 90 : 0))
+                        Circle()
+                            .fill(isWorking ? Theme.Status.positive : Theme.Colors.pewter)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("实时终端最新动态")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                        Text("· \(t.session)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                Text(isWorking ? "正在输出" : "会话在线")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(isWorking ? Theme.Status.positive : Theme.textTertiary)
+            }
+
+            if showLiveActivity {
+                if let latestLine, !latestLine.isEmpty {
+                    Text(latestLine)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                        .textSelection(.enabled)
+                } else {
+                    Text(liveFallbackHint(stage: tv.stage, ticket: t))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Theme.chrome.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
+    }
+
+    private func liveFallbackHint(stage: Stage, ticket: Ticket) -> String {
+        switch stage {
+        case .working(let queued):
+            if queued {
+                return "正在排队等待空闲执行槽位…"
+            }
+            return ticket.ack.isEmpty
+                ? "执行终端在线处理中，当前暂无新的滚动输出行。"
+                : "正在按开工确认推进中，当前暂无新的滚动输出行。"
+        case .person(.answer):
+            return "执行终端已暂停，正在等待你回答问题。"
+        case .person(.review):
+            return "工单已提交结果，正在等待评审确认。"
+        case .person(.blocked):
+            return "工单当前受阻，可发补充说明或重试。"
+        case .person(.failed):
+            return "本轮执行遇到错误，可查看摘要或点「重试」继续。"
+        case .person(.delivery):
+            return ticket.deliveryError ?? "消息送达受阻，可点「重试」重新投递。"
+        case .person(.stalled):
+            return "执行终端暂时停下且未提交回报，可点「原位看终端」检查或直接重试。"
+        case .idle:
+            return "执行终端在线待命中。"
+        case .ended:
+            return "工单已结单。"
+        }
     }
 }
