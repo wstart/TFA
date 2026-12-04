@@ -42,9 +42,15 @@ final class SuperagentRuntime {
     /// 主管终端此刻是否正在思考 / 执行中（窗格活跃、`agy` 显示 `esc to cancel` 或正在送入指令）。
     private(set) var routerBusy: Bool = false
     /// 主管实时动态（一句干净的人类可读状态，展示在「我的工作」内嵌主管栏）。
-    private(set) var routerActivityLine: String = "主管未启动 · 直接输入需求，发送时会自动拉起"
-    /// 正在把「我的清单」内嵌栏的一句话指令送达主管终端或接入组织。
-    private(set) var sendingToRouter: Bool = false
+    private(set) var routerActivityLine: String = "主管就绪 · 简单问题流式秒回，把握 ≥90% 的任务直接执行"
+    /// 正在把「我的清单」内嵌栏的指令通过输入管道分流或送达主管。
+    var sendingToRouter: Bool = false
+    /// 主管对简单问题的最新原位速答（展示在「我的工作」输入舱下方，支持 Markdown 渲染与一键转为任务）。
+    var lastDirectReply: DirectSupervisorReply?
+    /// 无头智能分流路由使用的模型后端覆盖（单测注入假后端；生产环境为 `nil` 时自动按 `speedProfile` 与 `settings` 选择）。
+    @ObservationIgnored var directRouterBackend: (any ModelBackend)?
+    /// 当前正在流式执行的输入管道任务句柄（供用户点击「停止」立即中断流式推理）。
+    @ObservationIgnored var activeInputTask: Task<InputPipelineOutcome, Never>?
     /// 打开数据库失败等：面板顶部显示。
     private(set) var setupError: String?
     /// 「我的清单」可用：启动时的工单 → 任务迁移成功。失败时首屏回退到旧的主管面板（注意事项 K-05）。
@@ -167,16 +173,19 @@ final class SuperagentRuntime {
         startWatchdog()
         startKnowledgeWorker()
         startOrgSync()
+        if installTools { prewarmInputPipelineIfNeeded() }
     }
 
     func stopLoop() {
+        activeInputTask?.cancel()
+        activeInputTask = nil
         loop?.cancel()
         loop = nil
         watchdogLoop?.cancel()
         watchdogLoop = nil
         knowledgeLoop?.cancel()
         knowledgeLoop = nil
-        ClaudeCLIBackend.terminateAll() // 研判中的 claude 子进程：App 退出时一并结束，不留孤儿
+        ClaudeCLIBackend.terminateAll() // 研判与常驻流式子进程：App 退出时一并结束，不留孤儿
         org.stop()
         if notifyToken != 0 { notify_cancel(notifyToken); notifyToken = 0 }
     }
@@ -600,6 +609,109 @@ final class SuperagentRuntime {
         return await task.value
     }
 
+    func setRouterBusyState(_ busy: Bool, line: String? = nil) {
+        if routerBusy != busy { routerBusy = busy }
+        if let line, routerActivityLine != line { routerActivityLine = line }
+    }
+
+    func dismissDirectReply() {
+        if lastDirectReply?.isStreaming == true {
+            cancelInputPipeline()
+        }
+        lastDirectReply = nil
+    }
+
+    /// 立即中断当前正在进行的输入管道流式回答或拆单（若已流出部分速答文字则保留在卡片上并结束流式状态）。
+    func cancelInputPipeline() {
+        activeInputTask?.cancel()
+        activeInputTask = nil
+        if var reply = lastDirectReply, reply.isStreaming {
+            reply.isStreaming = false
+            if reply.answerMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lastDirectReply = nil
+            } else {
+                lastDirectReply = reply
+            }
+        }
+        sendingToRouter = false
+        setRouterBusyState(false, line: "已停止生成 · 可继续追问或转为清单任务")
+    }
+
+    /// 后台静默预热常驻极速流式守护进程（消除首次发话的 CLI 启动与 Prompt 缓存冷启动开销）。
+    func prewarmInputPipelineIfNeeded() {
+        performPrewarmInputPipeline()
+    }
+
+    /// 将「主管速答卡」一键升级为清单任务（可选直接自动按建议派单）。
+    @discardableResult
+    func promoteDirectReplyToTask(_ reply: DirectSupervisorReply, autoAssign: Bool = false) -> Int64? {
+        let rawTitle = reply.suggestedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstLine = reply.question
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? "跟进事项"
+        let finalTitle = String((rawTitle.isEmpty ? firstLine : rawTitle).prefix(WorkTask.maxTitle))
+        let requestMD = """
+        \(reply.question)
+
+        ---
+        ### 主管前期速答参考
+        \(reply.answerMarkdown)
+        """
+        guard let taskID = createTask(.init(
+            title: finalTitle,
+            request: requestMD,
+            source: .router,
+            scope: reply.scope,
+            items: reply.suggestedItems,
+            by: "主管"
+        )) else { return nil }
+
+        if autoAssign, let tv = task(taskID) {
+            let allocations: [SuperagentEngine.Allocation] = tv.items.map { item in
+                var to = AssignHeuristic.suggest(item.text)
+                if let role = to.role, !roles.contains(where: { $0.name == role }) { to = .you }
+                return SuperagentEngine.Allocation(ord: item.ord, to: to)
+            }
+            let needsDir = AssignPreview.needsDirectory(
+                changes: allocations.map { ($0.ord, $0.to) },
+                roles: roles,
+                scope: reply.scope
+            )
+            if !allocations.isEmpty, !needsDir {
+                assign(taskID, allocations, oneTicket: true)
+                noteEcho(taskID, WorklistEchoText.assigned(allocations))
+            }
+        }
+        lastDirectReply = nil
+        return taskID
+    }
+
+    /// 统一无损输入管道入口（供原生富输入舱、Web 工作台等共同调用）：
+    /// - 简单问题 / 查进度 → 主管 1~3 秒无头直答（写入 `lastDirectReply`）；
+    /// - 追问已有工单 / 任务 → 无损挂接并通过文件信箱投递；
+    /// - 复杂任务 → 自动拆解清单项、匹配目录与历史经验卡，按 `envelope.autoAssign` 决定待确认或直接派单；
+    /// - 无法无头处理或指定 `.terminal` 时 → 将多行内容落盘后无缝回退后台主管终端。
+    @MainActor
+    func submitInputPipeline(
+        _ envelope: InputEnvelope,
+        routerDir: String,
+        knownProjects: [(name: String, path: String)] = []
+    ) async -> InputPipelineOutcome {
+        if sendingToRouter {
+            return InputPipelineOutcome(ok: false, kind: .failed, message: "上一条指令正在处理，请稍候或点「停止」中断…")
+        }
+        let task = Task { @MainActor in
+            await self.performSubmitInputPipeline(envelope, routerDir: routerDir, knownProjects: knownProjects)
+        }
+        activeInputTask = task
+        let outcome = await task.value
+        if activeInputTask == task {
+            activeInputTask = nil
+        }
+        return outcome
+    }
+
     /// 在「我的清单」内嵌栏直接向主管发送一句话（不切走当前工作清单视图！）：
     /// 1. 若匹配 `OrgJoinSpec.parse(trimmed)`（线上组织接入链接/口令），直接调用 `await org.register(phrase: trimmed)` 秒级接入组织，返回成功提示或错误原因；
     /// 2. 否则，确保主管终端已启动（若 `routerSession == nil` 或会话不在 tmux 中，自动调用 `await openRouter(dir: routerDir)` 并在侧栏静默收养 `onSessionCreated`，不切换用户的当前选中页面）；
@@ -804,7 +916,7 @@ final class SuperagentRuntime {
             if pane?.session != routerSession { routerSession = pane?.session }
             await updateRouterActivity(pane: pane)
         } else if routerSession == nil {
-            let idle = "主管未启动 · 直接输入需求，发送时会自动拉起"
+            let idle = "主管就绪 · 简单问题流式秒回，把握 ≥90% 的任务直接执行"
             if routerActivityLine != idle { routerActivityLine = idle }
         }
     }
@@ -817,7 +929,7 @@ final class SuperagentRuntime {
         }
         guard let pane else {
             if routerBusy { routerBusy = false }
-            let idle = "主管未启动 · 直接输入需求，发送时会自动拉起"
+            let idle = "主管就绪 · 简单问题流式秒回，把握 ≥90% 的任务直接执行"
             if routerActivityLine != idle { routerActivityLine = idle }
             return
         }
@@ -1323,11 +1435,10 @@ final class SuperagentRuntime {
         // 唤醒一个已经停下（交付 / 受阻 / 失败 / 未回报）的工单：占一个槽，人的跟进可以多用 1 个。
         if [.ready, .blocked, .failed, .waiting].contains(t.reportState),
            ((try? engine.busyCount(excluding: id)) ?? 0) >= settings.slots + 1 { return .later(3) }
-        let marker = "[TFA #\(id)·i\(last.id)]"
-        var body = pending.map(\.text).joined(separator: " ｜ ")
-        if body.count > 1500 { body = String(body.prefix(1500)) + "…（完整内容：tfa read ticket）" }
+        let payloadURL = try? InputPipeStore.writeTicketInputPayload(ticketID: id, inputs: pending)
+        let wakeLine = InputPipeStore.makeTicketWakeLine(ticketID: id, inputs: pending, payloadURL: payloadURL)
         let sentAt = clock()
-        switch await typeAndVerify(pane.pane, "\(marker) \(body)", marker: "#\(id)·i\(last.id)") {
+        switch await typeAndVerify(pane.pane, wakeLine, marker: "#\(id)·i\(last.id)") {
         case .dialog:
             if dialogStuck(e) { try? engine.deliveryBlocked(id, reason: "执行终端在等人确认一个对话框，消息送不进去") }
             return .later(5)

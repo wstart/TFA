@@ -15,6 +15,7 @@ import type { TerminalScreenResponse, TerminalSessionDTO } from './types';
 
 interface TerminalViewProps {
   initialTarget: string;
+  active?: boolean;
   onTargetChange: (target: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -34,6 +35,7 @@ const TOUCH_KEYS: Array<{ label: string; key: string }> = [
 
 export function TerminalView({
   initialTarget,
+  active = true,
   onTargetChange,
   onNotify,
 }: TerminalViewProps) {
@@ -79,14 +81,16 @@ export function TerminalView({
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     void loadSessions();
     const timer = window.setInterval(() => {
       if (!document.hidden) void loadSessions();
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [loadSessions]);
+  }, [active, loadSessions]);
 
   useEffect(() => {
+    if (!active) return;
     lastAnsiRef.current = '';
     setScreen(null);
     void loadScreen(target);
@@ -95,7 +99,19 @@ export function TerminalView({
       if (!document.hidden) void loadScreen(target);
     }, interval);
     return () => window.clearInterval(timer);
-  }, [target, mode, loadScreen]);
+  }, [active, target, mode, loadScreen]);
+
+  useEffect(() => {
+    if (!active || mode !== 'xterm') return;
+    const t = window.setTimeout(() => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // 忽略隐藏容器尺寸异常
+      }
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [active, mode]);
 
   // 对话看屏自动滚动到底部
   useEffect(() => {
@@ -241,27 +257,51 @@ export function TerminalView({
     }
   };
 
-  const currentSession = sessions.find((s) => s.id === target);
+  const displaySessions = useMemo<TerminalSessionDTO[]>(() => {
+    const base: TerminalSessionDTO[] =
+      sessions.length > 0
+        ? sessions
+        : [
+            {
+              id: 'router',
+              name: '主管',
+              kind: 'router',
+              label: '主管',
+              subtitle: '',
+              is_live: Boolean(screen?.is_live),
+              is_busy: Boolean(screen?.is_busy),
+            },
+          ];
+    if (target && !base.some((s) => s.id === target)) {
+      const fallbackLabel = target.startsWith('ticket:')
+        ? `工单 #${target.slice(7)}`
+        : target === 'router'
+          ? '主管'
+          : target;
+      return [
+        ...base,
+        {
+          id: target,
+          name: fallbackLabel,
+          kind: target.startsWith('ticket:') ? 'ticket' : 'router',
+          label: fallbackLabel,
+          subtitle: '',
+          is_live: Boolean(screen?.is_live),
+          is_busy: Boolean(screen?.is_busy),
+        },
+      ];
+    }
+    return base;
+  }, [sessions, target, screen?.is_live, screen?.is_busy]);
+
+  const currentSession = displaySessions.find((s) => s.id === target);
 
   return (
     <div className="wb-term-layout">
       {/* 顶部会话切换器与模式控制 */}
       <div className="wb-term-header">
         <div className="wb-term-sessions" role="tablist" aria-label="终端会话">
-          {(sessions.length > 0
-            ? sessions
-            : [
-                {
-                  id: 'router',
-                  name: '主管',
-                  kind: 'router',
-                  label: '主管',
-                  subtitle: '',
-                  is_live: Boolean(screen?.is_live),
-                  is_busy: Boolean(screen?.is_busy),
-                },
-              ]
-          ).map((s) => (
+          {displaySessions.map((s) => (
             <button
               key={s.id}
               type="button"
@@ -320,7 +360,7 @@ export function TerminalView({
         <div className="wb-term-subbar">
           <span className={`wb-dot${screen?.is_live ? ' is-online' : ''}`} />
           <span className="mono small">
-            {screen?.session_name || currentSession?.label || '主管'}
+            {currentSession?.label || (target === 'router' ? '主管' : screen?.session_name) || '主管'}
           </span>
           <span className="wb-term-activity">
             {screen?.activity_line || currentSession?.subtitle || '实时连接中'}

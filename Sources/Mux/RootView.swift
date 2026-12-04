@@ -95,11 +95,17 @@ struct RootView: View {
                     TerminalAreaView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+
+                if let peekSession = activePeekSessionName {
+                    TerminalPeekDrawer(sessionName: peekSession)
+                        .transition(Theme.Motion.reveal(edge: .bottom, reduceMotion: reduceMotion))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: appModel.tmuxMissing)
             .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: model.lastError != nil)
             .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: model.detachedNotice != nil)
+            .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: activePeekSessionName != nil)
             .overlay(alignment: .top) {
                 FontSizeHUD(size: appModel.fontSize, pulse: appModel.fontPulse)
             }
@@ -157,6 +163,27 @@ struct RootView: View {
 
     private var clampedSidebarWidth: CGFloat {
         CGFloat(min(max(liveSidebarWidth ?? sidebarWidth, minSidebar), maxSidebar))
+    }
+
+    /// 仅当工具面板占据主内容区（`TerminalAreaView` 未挂载），且未与内嵌主管终端重复挂载同一会话时，返回当前要窥视的会话名。
+    private var activePeekSessionName: String? {
+        let onPeekablePane = appModel.worklistSelected
+            || appModel.skillsSelected
+            || appModel.claudeMdSelected
+            || appModel.tunnelsSelected
+            || appModel.axisSelected
+            || appModel.labSelected
+            || appModel.superagentSelected
+        guard onPeekablePane,
+              let raw = appModel.peekingSessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if appModel.isEmbeddedRouterVisible {
+            if AppModel.isRouterSessionName(raw) { return nil }
+            if let conn = appModel.localConnection(named: raw), appModel.isRouterConnection(conn) {
+                return nil
+            }
+        }
+        return raw
     }
 }
 
@@ -254,6 +281,42 @@ private struct ActiveTerminalHeader: View {
             .help(appModel.sidebarCollapsed ? "显示侧栏 (⌘\\)" : "隐藏侧栏 (⌘\\)")
             .accessibilityLabel(appModel.sidebarCollapsed ? "显示侧栏" : "隐藏侧栏")
 
+            let needsCount = appModel.superagent.tasksNeedingYou.count
+            Button { appModel.openWorklist() } label: {
+                HStack(spacing: 5) {
+                    Text("← 我的工作")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(needsCount > 0 ? Theme.Status.attention : Theme.textPrimary)
+                    if needsCount > 0 {
+                        Text("\(needsCount)")
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 5)
+                            .frame(height: 16)
+                            .background(Theme.Status.attention, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    needsCount > 0 ? Theme.Status.attention.opacity(0.10) : Theme.chrome,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                        .stroke(needsCount > 0 ? Theme.Status.attention.opacity(0.32) : Theme.border, lineWidth: 1)
+                )
+            }
+            .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: Theme.Radius.sm))
+            .fixedSize()
+            .help("回到我的工作")
+            .accessibilityLabel(needsCount > 0 ? "回到我的工作，\(needsCount) 项需要你处理" : "回到我的工作")
+
+            Rectangle()
+                .fill(Theme.border)
+                .frame(width: 1, height: 14)
+                .accessibilityHidden(true)
+
             if let conn = connection {
                 let isRouter = conn.id == appModel.routerConnection?.id
                 let kind = TerminalKind.of(conn)
@@ -301,22 +364,6 @@ private struct ActiveTerminalHeader: View {
                 }
 
                 if isRouter {
-                    let needs = appModel.superagent.tasksNeedingYou.count
-                    Button { appModel.openWorklist() } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "list.bullet.clipboard")
-                            Text(needs > 0 ? "我的工作 · \(needs)" : "我的工作")
-                        }
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(needs > 0 ? Theme.Status.attention : Theme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(needs > 0 ? Theme.Status.attention.opacity(0.12) : Theme.surface2,
-                                    in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(PaperPressButtonStyle(cornerRadius: 6))
-                    .help("打开我的工作")
-
                     Button { appModel.restartRouter() } label: {
                         Image(systemName: "arrow.clockwise")
                             .frame(width: 24, height: 24)

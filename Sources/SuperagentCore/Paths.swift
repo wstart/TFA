@@ -22,6 +22,19 @@ public enum SuperagentPaths {
     public static var worktreesDir: URL { home.appendingPathComponent("worktrees", isDirectory: true) }
     /// 知识库 Markdown 镜像默认目录：`~/.tfa/knowledge/<项目名或global>/`。
     public static var knowledgeDir: URL { home.appendingPathComponent("knowledge", isDirectory: true) }
+    /// 上游输入暂存目录（粘贴截图、拖入附件、CLI 管道长输入）：`~/.tfa/inbox/`。
+    public static var inboxDir: URL { inboxDir(environment: ProcessInfo.processInfo.environment) }
+    public static func inboxDir(environment: [String: String]) -> URL {
+        home(environment: environment).appendingPathComponent("inbox", isDirectory: true)
+    }
+    /// 下游工单无损投递文件信箱目录：`~/.tfa/pipes/ticket-<id>/input-<seq>.md`。
+    public static var pipesDir: URL { pipesDir(environment: ProcessInfo.processInfo.environment) }
+    public static func pipesDir(environment: [String: String]) -> URL {
+        home(environment: environment).appendingPathComponent("pipes", isDirectory: true)
+    }
+    public static func ticketPipeDir(_ ticketID: Int64, environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        pipesDir(environment: environment).appendingPathComponent("ticket-\(ticketID)", isDirectory: true)
+    }
 
     /// Antigravity CLI（`agy`）全局自定义 Agent 目录：默认 `~/.gemini/config/agents`。
     /// 指定了 `AGY_CONFIG_DIR` 时写进 `<AGY_CONFIG_DIR>/agents`；指定了私有 `TFA_HOME`（测试 / 隔离实例）时写进 `<TFA_HOME>/agy-agents`，不污染真实用户目录。
@@ -39,6 +52,7 @@ public enum SuperagentPaths {
             .appendingPathComponent(".gemini/config/agents", isDirectory: true)
     }
     public static var agyRouterAgent: URL { agyAgentsDir.appendingPathComponent("tfa-router.md") }
+    public static var agyFastRouterAgent: URL { agyAgentsDir.appendingPathComponent("tfa-fast-router.md") }
     public static func agyRoleAgent(_ agentName: String) -> URL { agyAgentsDir.appendingPathComponent("\(agentName).md") }
 
     /// CLI 提交后发出的 Darwin 通知名，App 收到后立刻跑一轮 Pass（否则等 2 秒心跳）。

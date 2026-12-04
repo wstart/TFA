@@ -134,6 +134,7 @@ public enum SuperagentPrompts {
         s += "- 工单属于某个任务时，完成一项可以 `tfa report \(t)--state progress --item <n> --summary \"…\"` 勾掉清单的第 n 项（可选，不强求）；全部完成再报 ready，ready 会勾掉你负责的全部项。\n"
 
         s += "\n## 后续消息\n终端里以 `[TFA #<id>·i<n>]` 开头的消息是人对工单 #<id> 的跟进（回答、打回意见、补充、追问，可能经主管转达）或 TFA 的系统提示。\n"
+        s += "- 若消息中提示完整内容已写入信箱文件（如 `~/.tfa/pipes/ticket-<id>/input-<n>.md`），开工前**必须先读取该文件**（或运行 `tfa read ticket <id>`），以获取零截断的完整多行 Markdown、代码块与附带材料路径。\n"
         if r.standing {
             s += "- 不同工单的消息会先后到来：按开头的工单号分开处理，回报写对 `--ticket`。追问接着之前的结果时，直接用你记得的上下文。\n"
         }
@@ -184,6 +185,22 @@ public enum SuperagentPrompts {
     // MARK: - Antigravity CLI (`agy`) Custom Agents
 
     public static let agyRouterAgentName = "tfa-router"
+    public static let agyFastRouterAgentName = "tfa-fast-router"
+
+    /// 生成 `tfa-fast-router.md`：零工具（`tools: []`）极速分流与速答专用自定义 Agent，消除大体积工具 Schema 开销。
+    public static func agyFastRouterMarkdown() -> String {
+        """
+        ---
+        name: \(agyFastRouterAgentName)
+        description: \(yamlString("TFA 极速无头流式分流与速答器（零工具、低延迟）"))
+        mainAgent: true
+        subagent: false
+        tools: []
+        ---
+
+        你是 TFA 的「主管」极速流式分流与问答助手。严格按照用户消息给定的路由头与 Markdown 规范直接流式作答，不调用任何外部工具。
+        """
+    }
 
     /// 将任意角色名映射成稳定、纯 ASCII 的 `agy --agent` 标识符（内置角色用可读英文名，自定义角色用稳定 slug / FNV-1a 哈希）。
     public static func agyRoleAgentName(_ roleName: String) -> String {
@@ -257,6 +274,7 @@ public enum SuperagentPrompts {
         let dir = SuperagentPaths.agyAgentsDir
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try write(agyRouterMarkdown(), to: SuperagentPaths.agyRouterAgent)
+        try write(agyFastRouterMarkdown(), to: SuperagentPaths.agyFastRouterAgent)
         for r in roles {
             _ = try installAgyRole(r, acceptance: acceptance)
         }

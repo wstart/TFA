@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -67,6 +67,15 @@ export function TaskDetail({
   const [showDiff, setShowDiff] = useState(false);
   const [diffTicketId, setDiffTicketId] = useState<number | null>(null);
   const [showLinkPicker, setShowLinkPicker] = useState(false);
+  const [highlightedOrd, setHighlightedOrd] = useState<number | null>(null);
+  const [highlightedReportId, setHighlightedReportId] = useState<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   const loadAll = useCallback(async () => {
     try {
@@ -193,6 +202,81 @@ export function TaskDetail({
     }
   };
 
+  const handleFocusTicketResult = (ticketId: number, preferredOrd?: number) => {
+    const scheduleClearHighlight = () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedOrd(null);
+        setHighlightedReportId(null);
+      }, 1800);
+    };
+
+    const linkedItems = task.items.filter((it) => it.ticket_id === ticketId);
+    const preferredItem =
+      preferredOrd !== undefined ? task.items.find((it) => it.ord === preferredOrd) : undefined;
+
+    const summaryTargets =
+      preferredItem && preferredItem.summary?.trim()
+        ? [preferredItem]
+        : linkedItems.filter((it) => Boolean(it.summary?.trim()));
+
+    if (summaryTargets.length > 0) {
+      setOpenSummaries((prev) => {
+        const next = new Set(prev);
+        for (const it of summaryTargets) next.add(it.ord);
+        return next;
+      });
+      const targetOrd = summaryTargets[0].ord;
+      setHighlightedOrd(targetOrd);
+      setHighlightedReportId(null);
+      scheduleClearHighlight();
+      window.requestAnimationFrame(() => {
+        document
+          .getElementById(`wb-task-item-${targetOrd}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+      return;
+    }
+
+    const hasReport = task.tickets.some(
+      (tk) => tk.id === ticketId && Boolean(tk.report_summary || tk.attention),
+    );
+    if (preferredOrd === undefined && linkedItems.length > 0) {
+      const targetOrd = linkedItems[0].ord;
+      setHighlightedOrd(targetOrd);
+      setHighlightedReportId(null);
+      scheduleClearHighlight();
+      document
+        .getElementById(`wb-task-item-${targetOrd}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+
+    if (hasReport) {
+      setHighlightedOrd(null);
+      setHighlightedReportId(ticketId);
+      scheduleClearHighlight();
+      document
+        .getElementById(`wb-ticket-report-${ticketId}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+
+    if (linkedItems.length > 0) {
+      const targetOrd = (preferredItem ?? linkedItems[0]).ord;
+      setHighlightedOrd(targetOrd);
+      setHighlightedReportId(null);
+      scheduleClearHighlight();
+      document
+        .getElementById(`wb-task-item-${targetOrd}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      onNotify(`工单 #${ticketId} 尚无执行摘要，如需排查可点「终端调试」`);
+      return;
+    }
+
+    onNotify(`工单 #${ticketId} 暂无关联清单摘要，如需排查可点「终端调试」`);
+  };
+
   const taskKb = detail?.task_knowledge ?? null;
   const events = detail?.events ?? [];
   const primaryNeed = task.needs_you[0] ?? null;
@@ -254,15 +338,28 @@ export function TaskDetail({
           {task.scope ? <span className="wb-chip mono">{task.scope_short || task.scope}</span> : null}
           <span className="wb-chip">优先级 · {task.priority_label}</span>
           {task.tickets.map((tk) => (
-            <button
-              key={tk.id}
-              type="button"
-              className="wb-chip-btn"
-              onClick={() => onOpenTerminal(`ticket:${tk.id}`)}
-              title="打开工单终端"
-            >
-              <Terminal size={11} /> #{tk.id} {tk.role} · {tk.stage_label}
-            </button>
+            <span key={tk.id} className="wb-ticket-pill-group">
+              <button
+                type="button"
+                className="wb-chip-btn wb-ticket-pill-main"
+                onClick={() => handleFocusTicketResult(tk.id)}
+                title="展开并定位关联清单项摘要"
+              >
+                <span className={`wb-dot${tk.is_running ? ' is-online' : ''}`} />
+                <span>
+                  #{tk.id} {tk.role} · {tk.stage_label}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="wb-chip-btn wb-ticket-pill-term"
+                onClick={() => onOpenTerminal(`ticket:${tk.id}`)}
+                title={`在右侧抽屉打开 #${tk.id} 终端调试`}
+              >
+                <Terminal size={11} />
+                <span>终端调试</span>
+              </button>
+            </span>
           ))}
         </div>
 
@@ -631,7 +728,11 @@ export function TaskDetail({
             const canToggle = isOpen && (item.status === 'todo' || item.status === 'done');
             const summaryOpen = openSummaries.has(item.ord);
             return (
-              <li key={item.ord} className="wb-item-wrap">
+              <li
+                key={item.ord}
+                id={`wb-task-item-${item.ord}`}
+                className={`wb-item-wrap${highlightedOrd === item.ord ? ' is-highlighted' : ''}`}
+              >
                 <div className="wb-item-row">
                   <span className="mono wb-muted small wb-item-ord">{item.ord}</span>
                   {canToggle ? (
@@ -670,13 +771,25 @@ export function TaskDetail({
                     {item.assignee_label || '未定'}
                   </span>
                   {item.ticket_id ? (
-                    <button
-                      type="button"
-                      className="wb-chip-btn mono"
-                      onClick={() => onOpenTerminal(`ticket:${item.ticket_id}`)}
-                    >
-                      #{item.ticket_id}
-                    </button>
+                    <span className="wb-ticket-pill-group">
+                      <button
+                        type="button"
+                        className="wb-chip-btn mono wb-ticket-pill-main"
+                        onClick={() => handleFocusTicketResult(item.ticket_id!, item.ord)}
+                        title={item.summary ? '展开并定位此项执行摘要' : '定位关联工单结果'}
+                      >
+                        #{item.ticket_id}
+                      </button>
+                      <button
+                        type="button"
+                        className="wb-chip-btn wb-ticket-pill-term"
+                        onClick={() => onOpenTerminal(`ticket:${item.ticket_id}`)}
+                        title={`在右侧抽屉打开 #${item.ticket_id} 终端调试`}
+                      >
+                        <Terminal size={11} />
+                        <span>终端调试</span>
+                      </button>
+                    </span>
                   ) : null}
                   <span className="wb-item-status">{item.status_label}</span>
                   {isDone && task.status !== 'cancelled' ? (
@@ -856,7 +969,13 @@ export function TaskDetail({
             {task.tickets
               .filter((tk) => tk.report_summary || tk.attention)
               .map((tk) => (
-                <article key={tk.id} className="wb-ticket-report">
+                <article
+                  key={tk.id}
+                  id={`wb-ticket-report-${tk.id}`}
+                  className={`wb-ticket-report${
+                    highlightedReportId === tk.id ? ' is-highlighted' : ''
+                  }`}
+                >
                   <div className="wb-ticket-report-head">
                     <span className="mono wb-id">#{tk.id}</span>
                     <strong>{tk.role}</strong>
@@ -868,7 +987,7 @@ export function TaskDetail({
                       className="wb-btn quiet small"
                       onClick={() => onOpenTerminal(`ticket:${tk.id}`)}
                     >
-                      <Terminal size={12} /> 终端
+                      <Terminal size={12} /> 终端调试
                     </button>
                   </div>
                   {tk.attention ? (

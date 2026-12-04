@@ -186,32 +186,68 @@ extension AppModel {
         return TmuxServer.listLocalSessions().contains(sessionName)
     }
 
-    /// 跳到工单的执行终端；若工单已结束且原终端会话已关闭（或常驻角色终端已转去做别的单），自动弹出「工单执行摘要与归档记录」弹窗，保证永远打得开。
+    /// 原位打开底部终端窥视抽屉（不离开「我的工作」或当前任务卡）。
+    func peekTerminal(sessionName: String) {
+        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, hasLiveLocalTmuxSession(trimmed) else { return }
+        let isRouter = Self.isRouterSessionName(trimmed)
+        if isRouter && isEmbeddedRouterVisible { return }
+        if localConnection(named: trimmed) == nil {
+            adoptSuperagentSession(trimmed, isRouter: isRouter)
+        }
+        if !worklistSelected {
+            if let conn = localConnection(named: trimmed) {
+                activateTerminal(conn.id)
+            }
+            return
+        }
+        peekingSessionName = trimmed
+        syncEmbeddedRouterViewing()
+    }
+
+    /// 关闭原位终端窥视抽屉并释放终端键盘焦点。
+    func closePeekTerminal() {
+        guard peekingSessionName != nil else { return }
+        peekingSessionName = nil
+        syncEmbeddedRouterViewing()
+    }
+
+    /// 显式全屏切入某个本地 tmux 会话的终端视图（仅在用户主动点「全屏打开终端」时调用）。
+    func activateSessionFullScreen(_ sessionName: String) {
+        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, hasLiveLocalTmuxSession(trimmed) else { return }
+        peekingSessionName = nil
+        let isRouter = Self.isRouterSessionName(trimmed)
+        if localConnection(named: trimmed) == nil {
+            adoptSuperagentSession(trimmed, isRouter: isRouter)
+        }
+        if let conn = localConnection(named: trimmed) {
+            activateTerminal(conn.id)
+        }
+    }
+
+    /// 查看工单详情（以「我的工作」为中心）：
+    /// - 默认（`forceTerminal == false`）一律打开纸面化的「工单实况与归档面板」，绝不把用户强行踢出当前任务卡跳进黑底终端；
+    /// - `forceTerminal == true` 时：若当前在「我的工作」内则滑出原位终端窥视抽屉（保留上下文），否则切到该终端。
     func goToTicket(_ id: Int64, forceTerminal: Bool = false) {
         let resolved = superagent.views.first(where: { $0.id == id }) ?? (try? superagent.engine?.view(id))
         guard let v = resolved else { return }
         let session = v.ticket.session
-        let role = superagent.role(for: v.ticket)
         let sessionAlive = hasLiveLocalTmuxSession(session)
 
         if !forceTerminal {
-            // 1. 终端没开过，或 tmux 会话已经关闭 → 打开持久化的归档摘要弹窗
-            if session.isEmpty || !sessionAlive {
-                inspectingTicket = TicketArchiveRequest(ticketID: id)
-                return
-            }
-            // 2. 常驻角色（如「助理」「评审」）的已结束工单：终端可能已接着跑别的单，优先打开这张工单自己的归档摘要（弹窗内仍可一键跳去常驻终端）
-            if !v.ticket.isOpen && role.standing {
-                inspectingTicket = TicketArchiveRequest(ticketID: id)
-                return
-            }
+            inspectingTicket = TicketArchiveRequest(ticketID: id)
+            return
         }
 
         guard !session.isEmpty, sessionAlive else {
             inspectingTicket = TicketArchiveRequest(ticketID: id)
             return
         }
-        if localConnection(named: session) == nil { adoptSuperagentSession(session, isRouter: false) }
-        if let conn = localConnection(named: session) { activateTerminal(conn.id) }
+        if worklistSelected {
+            peekTerminal(sessionName: session)
+        } else {
+            activateSessionFullScreen(session)
+        }
     }
 }
