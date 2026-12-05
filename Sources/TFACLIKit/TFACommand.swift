@@ -151,7 +151,7 @@ public enum TFACommand {
         case nil:
             // 执行终端里读本工单；主管读概览。
             if a.value("ticket") != nil || c.inWorkerTerminal {
-                return Outcome(out: try Views.ticket(c.engine(), c.workerTicket(a, "read")))
+                return Outcome(out: try Views.ticket(c.engine(), c.workerTicket(a, "read"), env: c.env))
             }
             return Outcome(out: try Views.overview(c.engine()))
         case "ticket":
@@ -164,7 +164,7 @@ public enum TFACommand {
             } else {
                 throw CLIError.usage("缺少工单号", command: "read")
             }
-            return Outcome(out: try Views.ticket(c.engine(), id))
+            return Outcome(out: try Views.ticket(c.engine(), id, env: c.env))
         case "candidates": return Outcome(out: try Views.candidates(c.engine()))
         case "rules": return Outcome(out: try Views.rules(c.engine()))
         case "roles": return Outcome(out: try Views.roles(c.engine()))
@@ -368,10 +368,20 @@ public enum TFACommand {
             return r
         }
         let ask = a.value("ask")
-        try c.engine().report(id, .init(state: state, summary: summary, ask: ask, reportPath: path, item: item))
+        let engine = try c.engine()
+        try engine.report(id, .init(state: state, summary: summary, ask: ask, reportPath: path, item: item))
         let asked = !(ask ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let tail = state == .dropped ? "：工单已结束，停止工作。" : asked ? "，问题会转给人。" : "。"
-        return Outcome(out: "已回报 \(state.rawValue)\(item.map { "（第 \($0) 项）" } ?? "")\(tail)\n", changed: true)
+        var out = "已回报 \(state.rawValue)\(item.map { "（第 \($0) 项）" } ?? "")\(tail)"
+        if state != .dropped {
+            let pending = (try? engine.store.undelivered(id)) ?? []
+            if !pending.isEmpty {
+                let payloadURL = (try? InputPipeStore.writeTicketInputPayload(ticketID: id, inputs: pending, environment: c.env))
+                    ?? SuperagentPaths.ticketPipeDir(id, environment: c.env).appendingPathComponent("input-\(pending.last!.id).md")
+                out += "\n注意：本工单有 \(pending.count) 条新跟进消息待处理（完整内容：\(payloadURL.path)），请立即读取并继续处理后再提交最终回报。"
+            }
+        }
+        return Outcome(out: out + "\n", changed: true)
     }
 
     private static func handback(_ args: ArraySlice<String>, _ c: Context) throws -> Outcome {
@@ -518,8 +528,8 @@ public enum TFACommand {
               usage: "tfa eval decide --trigger tN --version V --rule id=match|no_match|requires_design_decision [--rule …] --decision accept|ignore [--title T] --reason 原因",
               about: "研判推断出的候选：每条启用的规则判断一次；方向不明确就 requires_design_decision 并 ignore。通过后 TFA 自己建任务（自动接单）或只记「本会接单」（只观察），不用再 accept", worker: false),
         Entry(command: "in",
-              usage: "tfa in [<一句话标题或说明>...] [--title T] [--scope 目录] [--file 路径]... [--item 清单项]... [--relate A-12,K-3] [--attach <#工单号 或 A-任务号>] [--to 角色] [--auto] [--priority 高|中|低]",
-              about: "外部 Unix 管道直通「我的工作」或已有工单：保留多行换行与代码块，超长 stdin 自动落盘 ~/.tfa/inbox/；--attach 无损补充给工单/任务，--auto 智能派单",
+              usage: "tfa in [<一句话标题或说明>...] [--title T] [--scope 目录] [--file 路径]... [--item 清单项]... [--relate A-12,K-3] [--attach <#工单号|A-任务号|last>] [--to 角色] [--auto] [--priority 高|中|低]",
+              about: "外部 Unix 管道直通「我的工作」或已有工单：保留多行换行与代码块，超长 stdin 自动落盘 ~/.tfa/inbox/；--attach 无损补充给工单/任务（支持 last 智能追投），--auto 智能派单",
               worker: false),
         Entry(command: "task add",
               usage: "tfa task add --title T [--request 原文] [--scope 目录] [--item 一项]... [--items -] [--suggest 1=助理,2=开发] [--assign-all 角色] [--priority 高|中|低] [--due YYYY-MM-DD] [--dep A-11] [--relate A-12,K-3] [--note 备注]",
@@ -570,8 +580,8 @@ public enum TFACommand {
               worker: false, person: true),
         Entry(command: "task done", usage: "tfa task done A-12 --item 4 [--undo]",
               about: "勾掉你自己的清单项（Agent 的项由回报推进）；当前阶段的项全勾完，任务自动进下一阶段", worker: false, person: true),
-        Entry(command: "task approve", usage: "tfa task approve A-12",
-              about: "通过待评审的任务 → 完成（界面上点「通过」会先合并工单分支，命令行不合并）", worker: false, person: true),
+        Entry(command: "task approve", usage: "tfa task approve A-12 [--no-merge]",
+              about: "通过待评审的任务 → 先安全合并工单分支再完成（加 --no-merge 跳过合并）", worker: false, person: true),
         Entry(command: "task reject", usage: "tfa task reject A-12 [--reason 意见]",
               about: "打回 → 回到进行中：意见送给原工单，没有工单时成为新清单项；意见可从 stdin 传入", worker: false, person: true),
         Entry(command: "task cancel", usage: "tfa task cancel A-12", about: "取消任务，名下打开的工单一并停止", worker: false, person: true),

@@ -18,11 +18,13 @@ struct EmbeddedRouterBar: View {
     @State private var prompt: String = ""
     @State private var editorHeight: CGFloat = InputComposerTextView.minHeight
     @State private var inputFocused: Bool = false
+    @State private var focusMountRetryTick: Int = 0
     @State private var isDropTargeted: Bool = false
 
     @State private var scopeSelection: InputComposerScopeSelection = .followFilter
     @State private var referencedTasks: [Int64] = []
     @State private var referencedKnowledge: [KnowledgeRef] = []
+    @State private var attachedKnowledgeTitles: [KnowledgeRef: String] = [:]
     @State private var attachments: [InputAttachment] = []
     @State private var routeMode: InputRouteMode = .smart
 
@@ -32,9 +34,11 @@ struct EmbeddedRouterBar: View {
     @State private var clearFeedbackTask: Task<Void, Never>?
     @State private var copiedReplyID: String?
     @State private var clearCopiedTask: Task<Void, Never>?
+    @State private var dismissedReply: DirectSupervisorReply?
 
     init(onManualNewTask: (() -> Void)? = nil) {
         self.onManualNewTask = onManualNewTask
+        InputComposerNotificationBridge.shared.ensureInstalled()
     }
 
     private struct SubmittedDraft: Equatable {
@@ -49,6 +53,48 @@ struct EmbeddedRouterBar: View {
         let id = UUID()
         let ok: Bool
         let message: String
+        var createdTaskIDs: [Int64] = []
+        var autoAssigned: Bool = false
+    }
+
+    /// 渐进披露状态判定：空闲时收起为 44pt 极简命令栏，任意激活信号出现时平滑展开完整多行输入舱。
+    static func shouldExpandComposer(
+        isFocused: Bool,
+        draft: String,
+        hasAttachments: Bool,
+        hasReferences: Bool,
+        isDropTargeted: Bool,
+        sending: Bool,
+        hasFeedback: Bool,
+        hasActiveReply: Bool,
+        routeMode: InputRouteMode
+    ) -> Bool {
+        isFocused
+            || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || hasAttachments
+            || hasReferences
+            || isDropTargeted
+            || sending
+            || hasFeedback
+            || hasActiveReply
+            || routeMode != .smart
+    }
+
+    @MainActor
+    static func undoAutoAssignedTasks(ids: [Int64], sa: SuperagentRuntime, appModel: AppModel) {
+        for id in ids {
+            if let tv = sa.task(id) {
+                let reset = tv.items
+                    .filter { $0.status != .done }
+                    .map { SuperagentEngine.Allocation(ord: $0.ord, to: .unassigned) }
+                if !reset.isEmpty {
+                    sa.assign(id, reset)
+                }
+            }
+        }
+        if let firstID = ids.first {
+            appModel.openWorklist(task: firstID)
+        }
     }
 
     private var speedProfile: InputSpeedProfile {
@@ -63,8 +109,22 @@ struct EmbeddedRouterBar: View {
         !trimmedPrompt.isEmpty || !attachments.isEmpty
     }
 
+    private func resolvedScopeInfo(_ sa: SuperagentRuntime, projects: [InputComposerProjectOption]) -> ResolvedComposerScope {
+        InputComposerContextBuilder.resolveEffectiveScope(
+            selection: scopeSelection,
+            activeFilter: appModel.worklistProjectFilter,
+            text: prompt,
+            knownProjects: projects,
+            selectedWorkspace: WorkspaceStore.shared.selected?.path,
+            allWorkspaces: WorkspaceStore.shared.projects.map(\.path),
+            openTaskScopes: sa.openTasks.map(\.task.scope),
+            fallbackDir: appModel.routerDirectory
+        )
+    }
+
     private var effectiveScope: String {
-        scopeSelection.resolvedScope(activeFilter: appModel.worklistProjectFilter)
+        let sa = appModel.superagent
+        return resolvedScopeInfo(sa, projects: collectProjectOptions(sa)).path
     }
 
     private func collectProjectOptions(_ sa: SuperagentRuntime) -> [InputComposerProjectOption] {
@@ -83,33 +143,51 @@ struct EmbeddedRouterBar: View {
     var body: some View {
         let sa = appModel.superagent
         let projects = collectProjectOptions(sa)
-        let currentScope = effectiveScope
+        let scopeInfo = resolvedScopeInfo(sa, projects: projects)
+        let currentScope = scopeInfo.path
+        let isScopeInferred = scopeInfo.isInferred
         let hasCapsules = !currentScope.isEmpty
             || !referencedTasks.isEmpty
             || !referencedKnowledge.isEmpty
             || !attachments.isEmpty
+        let isExpanded = Self.shouldExpandComposer(
+            isFocused: inputFocused,
+            draft: prompt,
+            hasAttachments: !attachments.isEmpty,
+            hasReferences: !referencedTasks.isEmpty || !referencedKnowledge.isEmpty,
+            isDropTargeted: isDropTargeted,
+            sending: sa.sendingToRouter,
+            hasFeedback: feedback != nil,
+            hasActiveReply: sa.lastDirectReply != nil,
+            routeMode: routeMode
+        )
 
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            VStack(alignment: .leading, spacing: 10) {
-                if hasCapsules {
-                    contextCapsulesBar(sa: sa, scope: currentScope)
-                        .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+            VStack(alignment: .leading, spacing: 0) {
+                if isExpanded {
+                    expandedComposerContent(
+                        sa: sa,
+                        scope: currentScope,
+                        isScopeInferred: isScopeInferred,
+                        projects: projects,
+                        hasCapsules: hasCapsules
+                    )
+                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+                } else {
+                    quietCommandBar(
+                        sa: sa,
+                        scope: currentScope,
+                        isScopeInferred: isScopeInferred,
+                        projects: projects
+                    )
+                    .transition(.opacity)
                 }
-
-                editorRow(sa: sa)
-
-                composerToolbar(sa: sa, scope: currentScope, projects: projects)
-
-                Hairline()
-
-                statusRow(sa)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
             .background(
                 isDropTargeted ? Theme.surface2.opacity(0.45) : Theme.surface,
                 in: RoundedRectangle(cornerRadius: Theme.Radius.lg)
             )
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg))
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.Radius.lg)
                     .stroke(
@@ -119,6 +197,7 @@ struct EmbeddedRouterBar: View {
                     .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: inputFocused)
                     .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: isDropTargeted)
             )
+            .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: isExpanded)
             .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: hasCapsules)
             .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
                 handleDropProviders(providers)
@@ -130,9 +209,13 @@ struct EmbeddedRouterBar: View {
             }
         }
         .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: sa.lastDirectReply?.id)
+        .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: isExpanded)
         .onAppear {
             if sa.setupError == nil {
                 sa.prewarmInputPipelineIfNeeded()
+            }
+            for pendingEvent in InputComposerNotificationBridge.shared.drainRecent() {
+                applyAttachmentEvent(pendingEvent, sa: sa)
             }
         }
         .onDisappear {
@@ -142,7 +225,12 @@ struct EmbeddedRouterBar: View {
             clearCopiedTask = nil
         }
         .onChange(of: appModel.routerInputFocusPulse) { _, _ in
-            inputFocused = true
+            focusComposer()
+        }
+        .onChange(of: sa.lastDirectReply?.id) { _, newID in
+            if let newID, dismissedReply != nil, dismissedReply?.id != newID {
+                dismissedReply = nil
+            }
         }
         .onChange(of: appModel.worklistProjectFilter) { _, newFilter in
             if newFilter != nil, scopeSelection == .cleared {
@@ -151,17 +239,251 @@ struct EmbeddedRouterBar: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: InputComposerNotificationBridge.attachKnowledgeNotification)) { note in
+            guard let event = InputComposerAttachmentEvent.parseAttachKnowledge(note.userInfo) else { return }
+            InputComposerNotificationBridge.shared.consumeMatching(event)
+            applyAttachmentEvent(event, sa: sa)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: InputComposerNotificationBridge.attachTaskNotification)) { note in
+            guard let event = InputComposerAttachmentEvent.parseAttachTask(note.userInfo) else { return }
+            InputComposerNotificationBridge.shared.consumeMatching(event)
+            applyAttachmentEvent(event, sa: sa)
+        }
         .onExitCommand {
             handleEscape(sa)
         }
     }
 
+    // MARK: - 极简单行命令栏（空闲态，约 44pt）与展开态输入舱
+
+    private func quietCommandBar(
+        sa: SuperagentRuntime,
+        scope: String,
+        isScopeInferred: Bool,
+        projects: [InputComposerProjectOption]
+    ) -> some View {
+        HStack(spacing: Theme.Space.sm) {
+            Circle()
+                .fill(statusDotColor(sa))
+                .frame(width: 6.5, height: 6.5)
+                .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: statusDotKey(sa))
+                .help(sa.routerActivityLine)
+                .accessibilityHidden(true)
+
+            Button {
+                focusComposer()
+            } label: {
+                HStack(spacing: 8) {
+                    Text("向主管发话，或粘贴截图 / 拖入文件…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text("⌘L")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Theme.textTertiary)
+                        .padding(.horizontal, 5)
+                        .frame(height: 18)
+                        .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 4))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.border, lineWidth: 1))
+                        .fixedSize()
+
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击或按 ⌘L 展开输入框，向主管发话、粘贴截图或拖入文件")
+            .accessibilityLabel("向主管发话，点击展开输入框")
+
+            HStack(spacing: 6) {
+                if !scope.isEmpty {
+                    compactProjectPill(scope: scope, isInferred: isScopeInferred, projects: projects)
+                }
+
+                if let savedReply = dismissedReply {
+                    Button {
+                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                            sa.lastDirectReply = savedReply
+                            dismissedReply = nil
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("上次速答")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 24)
+                        .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                    .fixedSize()
+                    .help("恢复刚刚收起的主管速答卡")
+                }
+
+                supervisorOverflowMenu(sa)
+
+                Button {
+                    focusComposer()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.textTertiary)
+                        .frame(width: 24, height: 24)
+                        .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .fixedSize()
+                .help("展开输入框向主管发话")
+                .accessibilityLabel("展开输入框")
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(minHeight: 44)
+    }
+
+    private func expandedComposerContent(
+        sa: SuperagentRuntime,
+        scope: String,
+        isScopeInferred: Bool,
+        projects: [InputComposerProjectOption],
+        hasCapsules: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if hasCapsules {
+                contextCapsulesBar(sa: sa, scope: scope, isScopeInferred: isScopeInferred)
+                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+            }
+
+            editorRow(sa: sa)
+
+            composerToolbar(sa: sa, scope: scope, isScopeInferred: isScopeInferred, projects: projects)
+
+            Hairline()
+
+            statusRow(sa)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func compactProjectPill(
+        scope: String,
+        isInferred: Bool,
+        projects: [InputComposerProjectOption]
+    ) -> some View {
+        let projName = WorklistSections.projectName(scope)
+        return Menu {
+            projectPickerMenuItems(scope: scope, projects: projects)
+        } label: {
+            HStack(spacing: 3) {
+                Text("@")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.brand)
+                Text(projName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 120)
+                if isInferred {
+                    Text("自动")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 24)
+            .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .menuStyle(.button)
+        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(isInferred ? "自动推导目标项目：\(scope)（点击可切换或清除项目限定）" : "当前目标项目：\(scope)（点击可切换或清除项目限定）")
+        .accessibilityLabel("目标项目 \(projName)")
+    }
+
+    private func supervisorOverflowMenu(_ sa: SuperagentRuntime) -> some View {
+        let isPeeking = sa.routerSession.map { appModel.peekingSessionName == $0 } ?? false
+        return Menu {
+            if let session = sa.routerSession {
+                Button {
+                    if isPeeking {
+                        appModel.closePeekTerminal()
+                    } else if appModel.hasLiveLocalTmuxSession(session) {
+                        appModel.peekTerminal(sessionName: session)
+                    } else {
+                        appModel.openRouter()
+                    }
+                } label: {
+                    Label(
+                        isPeeking ? "收起抽屉" : "打开主管抽屉",
+                        systemImage: isPeeking ? "rectangle.bottomhalf.inset.filled" : "rectangle.bottomhalf.filled"
+                    )
+                }
+
+                Button {
+                    appModel.restartRouter()
+                } label: {
+                    Label("重启主管终端", systemImage: "arrow.clockwise")
+                }
+                .disabled(sa.sendingToRouter)
+            } else {
+                Button {
+                    appModel.openRouter()
+                } label: {
+                    Label("启动主管终端", systemImage: "terminal")
+                }
+            }
+
+            if let onManualNewTask {
+                Divider()
+                Button {
+                    onManualNewTask()
+                } label: {
+                    Label("手动新建任务", systemImage: "plus.rectangle")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isPeeking ? Theme.textPrimary : Theme.textSecondary)
+                .frame(width: 26, height: 24)
+                .background(isPeeking ? Theme.surface2 : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isPeeking ? Theme.border : Color.clear, lineWidth: isPeeking ? 1 : 0)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .menuStyle(.button)
+        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("主管终端与更多操作")
+        .accessibilityLabel("更多主管操作")
+    }
+
     // MARK: - 上下文胶囊栏（已选项目、关联任务/经验卡、暂存附件）
 
-    private func contextCapsulesBar(sa: SuperagentRuntime, scope: String) -> some View {
+    private func contextCapsulesBar(sa: SuperagentRuntime, scope: String, isScopeInferred: Bool) -> some View {
         InputComposerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
             if !scope.isEmpty {
-                projectCapsule(scope)
+                projectCapsule(scope, isInferred: isScopeInferred)
             }
 
             ForEach(referencedTasks, id: \.self) { tid in
@@ -178,8 +500,11 @@ struct EmbeddedRouterBar: View {
         }
     }
 
-    private func projectCapsule(_ scope: String) -> some View {
+    private func projectCapsule(_ scope: String, isInferred: Bool) -> some View {
         let projName = WorklistSections.projectName(scope)
+        let helpText = isInferred
+            ? "自动推导目标项目目录：\(scope)\n点击在访达中定位，点右侧 × 可清除限定"
+            : "目标项目目录：\(scope)\n点击在访达中定位"
         return HStack(spacing: 3) {
             Button {
                 revealInFinder(path: scope)
@@ -191,6 +516,12 @@ struct EmbeddedRouterBar: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
+                    if isInferred {
+                        Text("自动")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Theme.textTertiary)
+                            .fixedSize()
+                    }
                 }
                 .padding(.leading, 7)
                 .padding(.trailing, 3)
@@ -198,7 +529,7 @@ struct EmbeddedRouterBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("目标项目目录：\(scope)\n点击在访达中定位")
+            .help(helpText)
 
             capsuleRemoveButton(label: "移除项目 \(projName)") {
                 Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
@@ -251,6 +582,9 @@ struct EmbeddedRouterBar: View {
             if let entry = matched?.entry {
                 return entry.tldr.isEmpty ? "\(entry.displayLabel) · \(entry.title)" : "\(entry.displayLabel) · \(entry.title)\n\(entry.tldr)"
             }
+            if let cachedTitle = attachedKnowledgeTitles[ref], !cachedTitle.isEmpty {
+                return "\(ref.label) · \(cachedTitle)"
+            }
             return "参考经验 \(ref.label)"
         }()
         return HStack(spacing: 3) {
@@ -259,6 +593,8 @@ struct EmbeddedRouterBar: View {
                     appModel.openKnowledgeBase(entryID: entry.id)
                 } else if case .task(let tid) = ref {
                     appModel.openWorklist(task: tid)
+                } else if case .knowledge(let kid) = ref {
+                    appModel.openKnowledgeBase(entryID: kid)
                 }
             } label: {
                 Text("✦ \(ref.label)")
@@ -317,6 +653,9 @@ struct EmbeddedRouterBar: View {
                 Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
                     attachments.removeAll { $0.id == att.id }
                 }
+                DispatchQueue.global(qos: .utility).async {
+                    InputPipeStore.removeStagedAttachment(att)
+                }
             }
         }
         .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
@@ -339,6 +678,7 @@ struct EmbeddedRouterBar: View {
     // MARK: - 多行编辑器主行
 
     private func editorRow(sa: SuperagentRuntime) -> some View {
+        let _ = focusMountRetryTick
         let isOrgJoin = attachments.isEmpty && OrgJoinSpec.parse(trimmedPrompt) != nil
         let leadingSymbol: String = {
             if isOrgJoin { return "globe" }
@@ -394,6 +734,15 @@ struct EmbeddedRouterBar: View {
             }
         }
         .frame(minHeight: InputComposerTextView.minHeight)
+        .onAppear {
+            if inputFocused {
+                DispatchQueue.main.async {
+                    if inputFocused {
+                        focusMountRetryTick &+= 1
+                    }
+                }
+            }
+        }
     }
 
     private var placeholderText: String {
@@ -414,6 +763,7 @@ struct EmbeddedRouterBar: View {
     private func composerToolbar(
         sa: SuperagentRuntime,
         scope: String,
+        isScopeInferred: Bool,
         projects: [InputComposerProjectOption]
     ) -> some View {
         let totalRefs = referencedTasks.count + referencedKnowledge.count
@@ -446,7 +796,7 @@ struct EmbeddedRouterBar: View {
                 .disabled(sa.sendingToRouter)
                 .help("选择本地文件、图片或目录作为附件（也支持直接 ⌘V 粘贴截图或拖入文件）")
 
-                projectPickerMenu(scope: scope, projects: projects)
+                projectPickerMenu(scope: scope, isInferred: isScopeInferred, projects: projects)
                     .disabled(sa.sendingToRouter)
 
                 referencePickerMenu(sa: sa, totalRefs: totalRefs)
@@ -528,53 +878,65 @@ struct EmbeddedRouterBar: View {
         .frame(minHeight: 24)
     }
 
-    private func projectPickerMenu(scope: String, projects: [InputComposerProjectOption]) -> some View {
+    @ViewBuilder
+    private func projectPickerMenuItems(scope: String, projects: [InputComposerProjectOption]) -> some View {
         let hasScope = !scope.isEmpty
-        let labelText = hasScope ? WorklistSections.projectName(scope) : "项目"
-        return Menu {
-            if projects.isEmpty {
-                Text("暂无已记录的项目目录")
-            } else {
-                Section("已知项目") {
-                    ForEach(projects) { proj in
-                        Button {
-                            Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                                scopeSelection = .explicit(proj.path)
-                            }
-                        } label: {
-                            HStack {
-                                Text(proj.name)
-                                if proj.path == scope {
-                                    Image(systemName: "checkmark")
-                                }
+        if projects.isEmpty {
+            Text("暂无已记录的项目目录")
+        } else {
+            Section("已知项目") {
+                ForEach(projects) { proj in
+                    Button {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            scopeSelection = .explicit(proj.path)
+                        }
+                    } label: {
+                        HStack {
+                            Text(proj.name)
+                            if proj.path == scope {
+                                Image(systemName: "checkmark")
                             }
                         }
                     }
                 }
             }
+        }
+        Divider()
+        Button("选择其他目录…") {
+            if let chosen = pickProjectDirectory(initialPath: scope) {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    scopeSelection = .explicit(chosen)
+                }
+            }
+        }
+        if let filterPath = appModel.worklistProjectFilter, !filterPath.isEmpty, filterPath != scope {
+            Button("跟随当前列表筛选（\(WorklistSections.projectName(filterPath))）") {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    scopeSelection = .followFilter
+                }
+            }
+        } else if scopeSelection == .cleared && appModel.worklistProjectFilter == nil {
+            Button("恢复自动项目推导") {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    scopeSelection = .followFilter
+                }
+            }
+        }
+        if hasScope {
             Divider()
-            Button("选择其他目录…") {
-                if let chosen = pickProjectDirectory(initialPath: scope) {
-                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                        scopeSelection = .explicit(chosen)
-                    }
+            Button("清除项目限定") {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    scopeSelection = .cleared
                 }
             }
-            if let filterPath = appModel.worklistProjectFilter, !filterPath.isEmpty, filterPath != scope {
-                Button("跟随当前列表筛选（\(WorklistSections.projectName(filterPath))）") {
-                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                        scopeSelection = .followFilter
-                    }
-                }
-            }
-            if hasScope {
-                Divider()
-                Button("清除项目限定") {
-                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                        scopeSelection = .cleared
-                    }
-                }
-            }
+        }
+    }
+
+    private func projectPickerMenu(scope: String, isInferred: Bool, projects: [InputComposerProjectOption]) -> some View {
+        let hasScope = !scope.isEmpty
+        let labelText = hasScope ? WorklistSections.projectName(scope) : "项目"
+        return Menu {
+            projectPickerMenuItems(scope: scope, projects: projects)
         } label: {
             HStack(spacing: 3) {
                 Text("@")
@@ -585,6 +947,12 @@ struct EmbeddedRouterBar: View {
                     .foregroundStyle(hasScope ? Theme.textPrimary : Theme.textSecondary)
                     .lineLimit(1)
                     .frame(maxWidth: 110)
+                if hasScope && isInferred {
+                    Text("自动")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize()
+                }
             }
             .padding(.horizontal, 7)
             .frame(height: 24)
@@ -592,7 +960,7 @@ struct EmbeddedRouterBar: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(hasScope ? "当前目标项目：\(scope)" : "指定目标项目目录（@ 项目）")
+        .help(hasScope ? (isInferred ? "自动推导目标项目：\(scope)（可切换或清除项目限定）" : "当前目标项目：\(scope)") : "指定目标项目目录（@ 项目）")
     }
 
     private func referencePickerMenu(sa: SuperagentRuntime, totalRefs: Int) -> some View {
@@ -754,13 +1122,58 @@ struct EmbeddedRouterBar: View {
 
             Group {
                 if let fb = feedback {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
                         Text(fb.message)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(fb.ok ? Theme.Status.positive : Theme.Status.error)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .help(fb.message)
+
+                        if let firstID = fb.createdTaskIDs.first {
+                            Button {
+                                Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                    appModel.openWorklist(task: firstID)
+                                }
+                            } label: {
+                                Text("查看 A-\(firstID)")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 20)
+                                    .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 5))
+                                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                                    .contentShape(RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
+                            .fixedSize()
+                            .help("打开任务卡 A-\(firstID)")
+
+                            if fb.autoAssigned {
+                                Button {
+                                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                        Self.undoAutoAssignedTasks(ids: fb.createdTaskIDs, sa: sa, appModel: appModel)
+                                        dismissFeedback()
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "arrow.uturn.backward")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                        Text("撤回改派")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 20)
+                                    .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 5))
+                                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                                    .contentShape(RoundedRectangle(cornerRadius: 5))
+                                }
+                                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
+                                .fixedSize()
+                                .help("停止刚派出的工单并回到待分配状态重新指定执行人")
+                            }
+                        }
 
                         Button {
                             dismissFeedback()
@@ -776,12 +1189,39 @@ struct EmbeddedRouterBar: View {
                         .accessibilityLabel("关闭提示")
                     }
                 } else {
-                    Text(sa.routerActivityLine)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(sa.routerActivityLine)
+                    HStack(spacing: 6) {
+                        Text(sa.routerActivityLine)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(sa.routerActivityLine)
+
+                        if sa.lastDirectReply == nil, !sa.sendingToRouter, let savedReply = dismissedReply {
+                            Button {
+                                Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                    sa.lastDirectReply = savedReply
+                                    dismissedReply = nil
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                    Text("展开上次速答")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
+                                .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                                .contentShape(RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
+                            .fixedSize()
+                            .help("恢复刚刚收起的主管速答卡")
+                        }
+                    }
                 }
             }
             .id(messageKey)
@@ -790,88 +1230,7 @@ struct EmbeddedRouterBar: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: Theme.Space.sm) {
-                if let onManualNewTask {
-                    Button {
-                        onManualNewTask()
-                    } label: {
-                        Text("手动建单")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Theme.textSecondary)
-                            .padding(.horizontal, 6)
-                            .frame(height: 24)
-                            .contentShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
-                    .help("手动填写标题与清单项新建任务")
-                }
-
-                if let session = sa.routerSession {
-                    Button {
-                        appModel.restartRouter()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 10, weight: .medium))
-                            Text("重启主管")
-                                .font(.system(size: 11.5))
-                        }
-                        .foregroundStyle(Theme.textSecondary)
-                        .padding(.horizontal, 6)
-                        .frame(height: 24)
-                        .contentShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
-                    .disabled(sa.sendingToRouter)
-                    .help("重启主管终端会话")
-
-                    let isPeeking = appModel.peekingSessionName == session
-                    Button {
-                        if isPeeking {
-                            appModel.closePeekTerminal()
-                        } else if appModel.hasLiveLocalTmuxSession(session) {
-                            appModel.peekTerminal(sessionName: session)
-                        } else {
-                            appModel.openRouter()
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isPeeking ? "rectangle.bottomhalf.inset.filled" : "rectangle.bottomhalf.filled")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(isPeeking ? "收起抽屉" : "主管抽屉")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(isPeeking ? Theme.surface2 : Theme.surface, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(isPeeking ? Theme.brand : Theme.border, lineWidth: 1))
-                        .contentShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
-                    .help("在底部抽屉原位查看后台主管实时终端，不离开当前清单")
-                } else {
-                    Button {
-                        appModel.openRouter()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("启动主管终端")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
-                        .contentShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
-                    .help("启动并查看后台主管实时终端")
-                }
-            }
-            .fixedSize()
+            supervisorOverflowMenu(sa)
         }
         .frame(minHeight: 24)
     }
@@ -942,6 +1301,23 @@ struct EmbeddedRouterBar: View {
                 } else {
                     HStack(spacing: 6) {
                         Button {
+                            followUpOnReply(reply, sa: sa)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrowshape.turn.up.left")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("追问")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, 7)
+                            .frame(height: 24)
+                            .contentShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
+                        .help("保留当前速答上下文并聚焦输入框继续追问")
+
+                        Button {
                             copyReplyMarkdown(reply)
                         } label: {
                             HStack(spacing: 3) {
@@ -979,6 +1355,7 @@ struct EmbeddedRouterBar: View {
 
                         Button {
                             Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                rememberDismissedReply(reply)
                                 sa.dismissDirectReply()
                             }
                         } label: {
@@ -989,7 +1366,7 @@ struct EmbeddedRouterBar: View {
                                 .contentShape(RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
-                        .help("收起速答卡")
+                        .help("收起速答卡（可在状态栏点「展开上次速答」恢复）")
                         .accessibilityLabel("收起速答卡")
                     }
                     .fixedSize()
@@ -1015,6 +1392,34 @@ struct EmbeddedRouterBar: View {
                     }
                 }
                 .frame(maxHeight: 320)
+            }
+
+            if !reply.suggestedItems.isEmpty && !reply.isStreaming {
+                Hairline()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("建议执行项预览")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Theme.textTertiary)
+                    InputComposerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(Array(reply.suggestedItems.enumerated()), id: \.offset) { idx, itemText in
+                            HStack(spacing: 4) {
+                                Text("\(idx + 1).")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Theme.textTertiary)
+                                Text(itemText)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                            .help(itemText)
+                        }
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -1202,12 +1607,75 @@ struct EmbeddedRouterBar: View {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
     }
 
-    private func handleEscape(_ sa: SuperagentRuntime) {
-        if inputFocused {
-            inputFocused = false
+    private func applyAttachmentEvent(_ event: InputComposerAttachmentEvent, sa: SuperagentRuntime) {
+        let currentScopeInfo = resolvedScopeInfo(sa, projects: collectProjectOptions(sa))
+        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+            switch event {
+            case .knowledge(let id, let title, let scope):
+                let matchedTaskRef = sa.knowledge
+                    .first(where: { $0.entry.id == id })?
+                    .entry.taskID
+                    .map { KnowledgeRef.task($0) }
+                let ref = KnowledgeRef.knowledge(id)
+                let alreadyReferenced = referencedKnowledge.contains(ref)
+                    || (matchedTaskRef.map { referencedKnowledge.contains($0) } ?? false)
+                if !alreadyReferenced {
+                    referencedKnowledge.append(ref)
+                }
+                if !title.isEmpty {
+                    attachedKnowledgeTitles[ref] = title
+                }
+                if !scope.isEmpty && (currentScopeInfo.path.isEmpty || currentScopeInfo.isInferred) {
+                    scopeSelection = .custom(scope)
+                }
+                inputFocused = true
+
+            case .task(let tid):
+                if !referencedTasks.contains(tid) {
+                    referencedTasks.append(tid)
+                }
+                if let tv = sa.task(tid) {
+                    let taskScope = InputComposerScopeSelection.cleanPath(tv.task.scope)
+                    if !taskScope.isEmpty && (currentScopeInfo.path.isEmpty || currentScopeInfo.isInferred) {
+                        scopeSelection = .custom(taskScope)
+                    }
+                }
+                inputFocused = true
+            }
         }
-        if sa.lastDirectReply != nil && trimmedPrompt.isEmpty {
-            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+    }
+
+    private func rememberDismissedReply(_ reply: DirectSupervisorReply) {
+        var snapshot = reply
+        snapshot.isStreaming = false
+        guard !snapshot.answerMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        dismissedReply = snapshot
+    }
+
+    private func followUpOnReply(_ reply: DirectSupervisorReply, sa: SuperagentRuntime) {
+        let replyScope = InputComposerScopeSelection.cleanPath(reply.scope)
+        let currentScopeInfo = resolvedScopeInfo(sa, projects: collectProjectOptions(sa))
+        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+            if !replyScope.isEmpty && (currentScopeInfo.path.isEmpty || currentScopeInfo.isInferred) {
+                scopeSelection = .custom(replyScope)
+            }
+            inputFocused = true
+        }
+    }
+
+    private func focusComposer() {
+        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+            inputFocused = true
+        }
+    }
+
+    private func handleEscape(_ sa: SuperagentRuntime) {
+        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+            if inputFocused {
+                inputFocused = false
+            }
+            if let currentReply = sa.lastDirectReply, trimmedPrompt.isEmpty {
+                rememberDismissedReply(currentReply)
                 sa.dismissDirectReply()
             }
         }
@@ -1237,7 +1705,16 @@ struct EmbeddedRouterBar: View {
             createdID = sa.promoteDirectReplyToTask(reply, autoAssign: autoAssign)
         }
         if let id = createdID {
-            showFeedback(ok: true, message: "已转为清单任务 A-\(id)")
+            if dismissedReply?.id == reply.id {
+                dismissedReply = nil
+            }
+            let didAutoAssign = autoAssign && (sa.task(id)?.items.contains(where: { $0.assignee != .unassigned }) ?? false)
+            showFeedback(
+                ok: true,
+                message: "已转为清单任务 A-\(id)",
+                createdTaskIDs: [id],
+                autoAssigned: didAutoAssign
+            )
         } else if let err = sa.actionError {
             showFeedback(ok: false, message: err)
         }
@@ -1263,7 +1740,8 @@ struct EmbeddedRouterBar: View {
 
     private func submit() {
         let sa = appModel.superagent
-        let currentScope = effectiveScope
+        let projectOptions = collectProjectOptions(sa)
+        let currentScope = resolvedScopeInfo(sa, projects: projectOptions).path
         let currentSpeed = speedProfile
         let envelope = InputComposerContextBuilder.buildEnvelope(
             text: prompt,
@@ -1273,7 +1751,11 @@ struct EmbeddedRouterBar: View {
             attachments: attachments,
             autoAssign: autoAssign,
             mode: routeMode,
-            speedProfile: currentSpeed
+            speedProfile: currentSpeed,
+            knownProjects: projectOptions,
+            knownTaskIDs: sa.loaded ? Set(sa.tasks.map(\.id)) : nil,
+            knownKnowledge: sa.loaded ? Set(sa.knowledge.map(\.entry.id)) : nil,
+            allowInlineScope: scopeSelection != .cleared
         )
         guard envelope.hasContent, !sa.sendingToRouter else { return }
 
@@ -1299,7 +1781,7 @@ struct EmbeddedRouterBar: View {
 
         dismissFeedback()
         let dir = appModel.routerDirectory
-        let knownProjects = collectProjectOptions(sa).map { (name: $0.name, path: $0.path) }
+        let knownProjects = projectOptions.map { (name: $0.name, path: $0.path) }
 
         Task { @MainActor in
             let outcome = await sa.submitInputPipeline(
@@ -1309,7 +1791,16 @@ struct EmbeddedRouterBar: View {
             )
             if outcome.ok {
                 lastSubmittedDraft = nil
-                showFeedback(ok: true, message: outcome.message)
+                if case .tasksCreated(let ids, let isAutoAssigned) = outcome.kind {
+                    showFeedback(
+                        ok: true,
+                        message: outcome.message,
+                        createdTaskIDs: ids,
+                        autoAssigned: isAutoAssigned
+                    )
+                } else {
+                    showFeedback(ok: true, message: outcome.message)
+                }
             } else if cancelledByUser {
                 dismissFeedback()
             } else {
@@ -1330,12 +1821,31 @@ struct EmbeddedRouterBar: View {
         }
     }
 
-    private func showFeedback(ok: Bool, message: String) {
+    static func feedbackDurationNanoseconds(createdTaskIDs: [Int64], autoAssigned: Bool) -> UInt64 {
+        guard !createdTaskIDs.isEmpty else { return 5_000_000_000 }
+        return autoAssigned ? 12_000_000_000 : 8_000_000_000
+    }
+
+    private func showFeedback(
+        ok: Bool,
+        message: String,
+        createdTaskIDs: [Int64] = [],
+        autoAssigned: Bool = false
+    ) {
         clearFeedbackTask?.cancel()
-        let entry = Feedback(ok: ok, message: message)
+        let entry = Feedback(
+            ok: ok,
+            message: message,
+            createdTaskIDs: createdTaskIDs,
+            autoAssigned: autoAssigned
+        )
         feedback = entry
+        let durationNs = Self.feedbackDurationNanoseconds(
+            createdTaskIDs: createdTaskIDs,
+            autoAssigned: autoAssigned
+        )
         clearFeedbackTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: durationNs)
             guard !Task.isCancelled, feedback?.id == entry.id else { return }
             feedback = nil
             clearFeedbackTask = nil

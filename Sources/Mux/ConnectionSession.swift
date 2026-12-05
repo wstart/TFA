@@ -91,6 +91,9 @@ final class ConnectionSession: Identifiable {
     @ObservationIgnored var onOutputFinished: ((_ wasViewing: Bool) -> Void)?
     @ObservationIgnored private var outputIdleTask: Task<Void, Never>?
     @ObservationIgnored private var finishedResetTask: Task<Void, Never>?
+    @ObservationIgnored private var lastOutputUptime: TimeInterval = 0
+    @ObservationIgnored private(set) var outputIdleTaskSpawnCount = 0
+    var hasActiveOutputIdleTask: Bool { outputIdleTask != nil }
     /// Seconds of no %output after which an output burst counts as finished.
     static let outputIdleGap: Double = 1.2
     /// When the current output burst began — burst-finished notifications require a minimum duration
@@ -432,18 +435,33 @@ final class ConnectionSession: Identifiable {
         onNeedsAttention?(message)
     }
 
-    /// Called for every %output batch: enter the streaming phase and (re)arm the idle timer. When the
-    /// timer fires (no output for `outputIdleGap`), the burst is finished → effect + notification hook.
-    private func noteOutputActivity() {
+    /// Called for every %output batch: enter the streaming phase and arm a single coalesced idle timer
+    /// per burst (O(1) Task allocation regardless of chunk frequency). When `outputIdleGap` elapses
+    /// since `lastOutputUptime` with no new output, the burst is finished → effect + notification hook.
+    func noteOutputActivity() {
+        lastOutputUptime = ProcessInfo.processInfo.systemUptime
         if outputPhase != .streaming {
             outputPhase = .streaming
             burstStartedAt = Date()
         }
-        finishedResetTask?.cancel(); finishedResetTask = nil
-        outputIdleTask?.cancel()
-        outputIdleTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(Self.outputIdleGap * 1_000_000_000))
-            guard !Task.isCancelled else { return }
+        if finishedResetTask != nil {
+            finishedResetTask?.cancel()
+            finishedResetTask = nil
+        }
+        guard outputIdleTask == nil else { return }
+        outputIdleTaskSpawnCount &+= 1
+        outputIdleTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let remaining = Self.outputIdleGap - (ProcessInfo.processInfo.systemUptime - self.lastOutputUptime)
+                if remaining > 0.01 {
+                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                } else {
+                    break
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.outputIdleTask = nil
             self.outputFinished()
         }
     }
@@ -455,9 +473,10 @@ final class ConnectionSession: Identifiable {
         guard outputPhase == .streaming, !intentionalClose else { return }
         outputPhase = .justFinished
         onOutputFinished?(isViewing)              // AppModel decides whether to post a system notification
-        finishedResetTask = Task { @MainActor in
+        finishedResetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000) // let the finish effect play, then settle
-            guard !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled else { return }
+            self.finishedResetTask = nil
             if self.outputPhase == .justFinished { self.outputPhase = .idle }
         }
     }
@@ -708,7 +727,8 @@ final class ConnectionSession: Identifiable {
     func disconnect() {
         intentionalClose = true
         reconnectTask?.cancel(); reconnectTask = nil
-        outputIdleTask?.cancel(); finishedResetTask?.cancel()
+        outputIdleTask?.cancel(); outputIdleTask = nil
+        finishedResetTask?.cancel(); finishedResetTask = nil
         outputPhase = .idle
         isReconnecting = false
         controller.disconnect()
@@ -719,6 +739,9 @@ final class ConnectionSession: Identifiable {
     func close() {
         intentionalClose = true
         reconnectTask?.cancel(); reconnectTask = nil
+        outputIdleTask?.cancel(); outputIdleTask = nil
+        finishedResetTask?.cancel(); finishedResetTask = nil
+        outputPhase = .idle
         isReconnecting = false
         controller.killAttachedSession()
         controller.disconnect()

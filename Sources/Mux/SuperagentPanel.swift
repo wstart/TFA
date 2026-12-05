@@ -1011,16 +1011,16 @@ private struct APIKeyRow: View {
                 .textFieldStyle(.roundedBorder).frame(width: 200)
                 .accessibilityLabel("Anthropic API key")
             Button("保存") {
-                ModelAPIKeyStore.save(typed)
+                ModelAPIKeyStore.cachedSave(typed)
                 key = ""
                 saved = true
             }
             .controlSize(.small).disabled(typed.isEmpty)
             if saved {
-                Button("清除") { ModelAPIKeyStore.delete(); saved = false }.controlSize(.small)
+                Button("清除") { ModelAPIKeyStore.cachedDelete(); saved = false }.controlSize(.small)
             }
         }
-        .onAppear { saved = ModelAPIKeyStore.load() != nil }
+        .onAppear { saved = ModelAPIKeyStore.cachedLoad() != nil }
     }
 }
 

@@ -168,14 +168,31 @@ extension SuperagentEngine {
         }
     }
 
+    private static let itemSummariesMigratedKey = "migrated.itemSummaries.v1"
+
+    /// 启动时幂等回填存量历史清单项摘要：已完成过（`migrated.itemSummaries.v1 == "1"`）且 `!force` 时立即 O(1) 返回 `0`，不开 `BEGIN IMMEDIATE` 写事务。
+    @discardableResult
+    public func backfillItemSummariesIfNeeded(force: Bool = false) throws -> Int {
+        if !force, try store.kv(Self.itemSummariesMigratedKey) == "1" {
+            return 0
+        }
+        return try backfillItemSummaries()
+    }
+
+    @discardableResult
+    public func backfillItemSummaries(force: Bool) throws -> Int {
+        try backfillItemSummariesIfNeeded(force: force)
+    }
+
     /// 自动回填存量历史清单项的摘要（从已结束工单的 `reportSummary` 与任务时间线 `完成第 N 项：…` 中恢复，使老任务每一项都能点开看摘要）。
     @discardableResult
     public func backfillItemSummaries() throws -> Int {
         try store.transaction {
             let allTasks = try store.tasks(endedLimit: 500)
+            let itemsByTask = try store.items(taskIDs: allTasks.map(\.id))
             var updatedCount = 0
             for t in allTasks {
-                let items = try store.items(t.id)
+                let items = itemsByTask[t.id] ?? []
                 guard items.contains(where: { $0.summary.isEmpty && ($0.status == .done || $0.ticketID != nil) }) else { continue }
                 let events = try store.events(taskID: t.id, limit: 200)
                 let tickets = Dictionary(uniqueKeysWithValues: try store.tickets(task: t.id).map { ($0.id, $0) })
@@ -205,6 +222,7 @@ extension SuperagentEngine {
                     }
                 }
             }
+            try store.setKV(Self.itemSummariesMigratedKey, "1")
             return updatedCount
         }
     }

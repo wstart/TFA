@@ -5,6 +5,87 @@ import Foundation
 /// Used at launch to DISCOVER existing sessions so the app can resume them. These run a short
 /// `tmux` subprocess and exit; they never hold a control-mode connection open.
 public enum TmuxServer {
+    private static let subprocessQueue = DispatchQueue(
+        label: "com.tfa.tmuxkit.subprocess",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private final class SubprocessBox<T>: @unchecked Sendable {
+        var value: T!
+    }
+
+    /// Execute a short-lived subprocess strictly off the main thread.
+    ///
+    /// Calling `-[NSConcreteTask waitUntilExit]` on `Thread.isMainThread` pumps `CFRunLoopGetMain()`
+    /// (`_CFRunLoopRunSpecificWithOptions`), which re-enters macOS `UpdateCycle`
+    /// (`UC::DriverCore::continueProcessing()`) and crashes (`EXC_BAD_ACCESS`) when triggered during
+    /// AppKit/SwiftUI layout or display-cycle callbacks. Dispatching `.async` onto a worker pthread
+    /// and waiting on a Mach `DispatchSemaphore` avoids spinning `CFRunLoopGetMain()` altogether.
+    public static func runSubprocess(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = utf8Environment(),
+        currentDirectory: String? = nil,
+        captureStderr: Bool = false
+    ) -> (status: Int32, stdout: Data, stderr: Data)? {
+        let work: @Sendable () -> (status: Int32, stdout: Data, stderr: Data)? = {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            if let environment {
+                process.environment = environment
+            }
+            if let currentDirectory {
+                process.currentDirectoryURL = URL(fileURLWithPath: currentDirectory)
+            }
+            process.standardInput = FileHandle.nullDevice
+
+            let stdout = Pipe()
+            let stderr = Pipe()
+            process.standardOutput = stdout
+            process.standardError = captureStderr ? stderr : FileHandle.nullDevice
+
+            do {
+                try process.run()
+            } catch {
+                return nil
+            }
+
+            if captureStderr {
+                let errGroup = DispatchGroup()
+                errGroup.enter()
+                let errBox = SubprocessBox<Data>()
+                errBox.value = Data()
+                let errHandle = stderr.fileHandleForReading
+                subprocessQueue.async {
+                    errBox.value = errHandle.readDataToEndOfFile()
+                    errGroup.leave()
+                }
+                let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                errGroup.wait()
+                return (process.terminationStatus, outData, errBox.value)
+            } else {
+                let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (process.terminationStatus, outData, Data())
+            }
+        }
+
+        if Thread.isMainThread {
+            let box = SubprocessBox<(status: Int32, stdout: Data, stderr: Data)?>()
+            let sem = DispatchSemaphore(value: 0)
+            subprocessQueue.async {
+                box.value = work()
+                sem.signal()
+            }
+            sem.wait()
+            return box.value
+        }
+        return work()
+    }
+
     /// Environment for spawned tmux processes with a UTF-8 ctype forced on.
     ///
     /// GUI apps launched from Finder/`open` inherit a minimal, often C/POSIX-locale environment.
@@ -36,15 +117,8 @@ public enum TmuxServer {
         if let socket = socketName { args += ["-L", socket] }
         args += ["-u", "list-windows", "-a", "-F", "#{session_name}\u{1f}#{window_activity}"] // US separator
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tmux)
-        process.arguments = args
-        process.environment = utf8Environment()
-        let stdout = Pipe(); process.standardOutput = stdout; process.standardError = Pipe()
-        do { try process.run() } catch { return [:] }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return [:] }
+        guard let res = runSubprocess(executable: tmux, arguments: args), res.status == 0 else { return [:] }
+        let data = res.stdout
 
         var out: [String: Int] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
@@ -72,15 +146,8 @@ public enum TmuxServer {
         if let socket = socketName { args += ["-L", socket] }
         args += ["-u", "capture-pane", "-p", "-t", session]
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tmux)
-        process.arguments = args
-        process.environment = utf8Environment()
-        let stdout = Pipe(); process.standardOutput = stdout; process.standardError = Pipe()
-        do { try process.run() } catch { return [] }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return [] }
+        guard let res = runSubprocess(executable: tmux, arguments: args), res.status == 0 else { return [] }
+        let data = res.stdout
 
         var picked: [String] = []
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false).reversed() {
@@ -107,14 +174,8 @@ public enum TmuxServer {
             args += ["display-message", "-p", marker + "\(i)", ";", "capture-pane", "-p", "-t", name]
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tmux)
-        process.arguments = args
-        process.environment = utf8Environment()
-        let stdout = Pipe(); process.standardOutput = stdout; process.standardError = Pipe()
-        do { try process.run() } catch { return [:] }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        guard let res = runSubprocess(executable: tmux, arguments: args) else { return [:] }
+        let data = res.stdout
 
         // Walk the output; each marker line starts the next session's capture. (A session that
         // vanished mid-tick ends the chain early — the rest simply show up next tick.)
@@ -143,28 +204,8 @@ public enum TmuxServer {
         // `-u` forces UTF-8 so multibyte session names aren't mangled under a C-locale launch.
         args += ["-u", "list-sessions", "-F", "#{session_name}"]
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tmux)
-        process.arguments = args
-        process.environment = utf8Environment()
-
-        let stdout = Pipe()
-        process.standardOutput = stdout
-        process.standardError = Pipe() // swallow "error connecting ..." when no server exists
-
-        do {
-            try process.run()
-        } catch {
-            return []
-        }
-
-        // Read BEFORE waitUntilExit to avoid a full-pipe-buffer deadlock.
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else { return [] }
-
-        return parseSessionNames(data)
+        guard let res = runSubprocess(executable: tmux, arguments: args), res.status == 0 else { return [] }
+        return parseSessionNames(res.stdout)
     }
 
     /// List existing tmux session names on a REMOTE host over ssh, as a ONE-SHOT (NOT `-CC`) query.
@@ -247,15 +288,8 @@ public enum TmuxServer {
         args += ["-u", "list-panes", "-a", "-F",
                  "#{window_active}#{pane_active}\u{1f}#{session_name}\u{1f}#{pane_current_command}\u{1f}#{pane_current_path}"]
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tmux)
-        process.arguments = args
-        process.environment = utf8Environment()
-        let stdout = Pipe(); process.standardOutput = stdout; process.standardError = Pipe()
-        do { try process.run() } catch { return [] }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return [] }
+        guard let res = runSubprocess(executable: tmux, arguments: args), res.status == 0 else { return [] }
+        let data = res.stdout
 
         var out: [PaneMetadata] = []
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {

@@ -24,14 +24,146 @@ struct ModelBackendError: Error, CustomStringConvertible {
 }
 
 enum ModelBackends {
-    /// 按设置选后端（API 的 key 此刻从钥匙串读；没有 key 调用时才报错，面板上另有提示）。
+    /// 按设置选后端（API 的 key 走内存缓存读取，首次读钥匙串后 O(1) 命中；没有 key 调用时才报错，面板上另有提示）。
     static func make(_ s: Settings) -> ModelBackend {
         switch s.modelBackend {
         case .cli: return ClaudeCLIBackend(model: s.modelName)
         case .agy: return AgyCLIBackend(model: s.modelName)
-        case .api: return AnthropicAPIBackend(model: s.modelName, apiKey: ModelAPIKeyStore.load())
+        case .api: return AnthropicAPIBackend(model: s.modelName, apiKey: ModelAPIKeyStore.cachedLoad())
         case .axisModel: return AxisModelBackend(model: s.modelName)
         }
+    }
+}
+
+/// 线程安全的可执行文件路径 60s TTL 缓存，避免 `@MainActor` 每次输入都在磁盘上扫描整条 `$PATH`。
+final class CLILocatorCache: @unchecked Sendable {
+    static let defaultTTL: TimeInterval = 60
+
+    private let lock = NSLock()
+    private let ttl: TimeInterval
+    private var cachedPath: String?
+    private var expiresAt: TimeInterval = -.infinity
+    private var hasCachedValue = false
+    private(set) var scanCount = 0
+
+    init(ttl: TimeInterval = CLILocatorCache.defaultTTL) {
+        self.ttl = ttl
+    }
+
+    func resolve(now: TimeInterval = ProcessInfo.processInfo.systemUptime, scanner: () -> String?) -> String? {
+        lock.withLock {
+            if hasCachedValue, now < expiresAt {
+                return cachedPath
+            }
+            scanCount += 1
+            let found = scanner()
+            cachedPath = found
+            expiresAt = now + ttl
+            hasCachedValue = true
+            return found
+        }
+    }
+
+    func invalidate() {
+        lock.withLock {
+            hasCachedValue = false
+            cachedPath = nil
+            expiresAt = -.infinity
+            scanCount = 0
+        }
+    }
+}
+
+extension ModelAPIKeyStore {
+    private final class CacheState: @unchecked Sendable {
+        let lock = NSLock()
+        var populated = false
+        var cachedValue: String?
+        var rawLoader: @Sendable () -> String? = { ModelAPIKeyStore.load() }
+        var rawSaver: @Sendable (String) -> Void = { ModelAPIKeyStore.save($0) }
+        var rawDeleter: @Sendable () -> Void = { ModelAPIKeyStore.delete() }
+    }
+
+    private static let cacheState = CacheState()
+
+    /// 线程安全内存缓存读取：首次访问后 O(1) 返回内存值（含未配置 key 的负缓存），不在 `@MainActor` 重复阻塞等待 `securityd`。
+    static func cachedLoad() -> String? {
+        cacheState.lock.withLock {
+            if cacheState.populated {
+                return cacheState.cachedValue
+            }
+            let raw = cacheState.rawLoader()
+            let normalized = (raw?.isEmpty == true) ? nil : raw
+            cacheState.cachedValue = normalized
+            cacheState.populated = true
+            return normalized
+        }
+    }
+
+    /// 写入钥匙串并立即刷新内存缓存。
+    static func cachedSave(_ key: String) {
+        cacheState.lock.withLock {
+            cacheState.rawSaver(key)
+            cacheState.cachedValue = key.isEmpty ? nil : key
+            cacheState.populated = true
+        }
+    }
+
+    /// 删除钥匙串条目并立即清空内存缓存。
+    static func cachedDelete() {
+        cacheState.lock.withLock {
+            cacheState.rawDeleter()
+            cacheState.cachedValue = nil
+            cacheState.populated = true
+        }
+    }
+
+    /// 手动失效内存缓存，使下一次 `cachedLoad()` 重新读取底层存储。
+    static func invalidateCache() {
+        cacheState.lock.withLock {
+            cacheState.populated = false
+            cacheState.cachedValue = nil
+        }
+    }
+
+    /// 单测专用钩子：在不读写宿主机真实钥匙串的前提下验证内存缓存命中与 `save` / `delete` 即时失效行为。
+    static func withTestBacking<T>(
+        load: @escaping @Sendable () -> String?,
+        save: @escaping @Sendable (String) -> Void,
+        delete: @escaping @Sendable () -> Void,
+        body: () throws -> T
+    ) rethrows -> T {
+        let prev = cacheState.lock.withLock { () -> (
+            populated: Bool,
+            cachedValue: String?,
+            loader: @Sendable () -> String?,
+            saver: @Sendable (String) -> Void,
+            deleter: @Sendable () -> Void
+        ) in
+            let snapshot = (
+                cacheState.populated,
+                cacheState.cachedValue,
+                cacheState.rawLoader,
+                cacheState.rawSaver,
+                cacheState.rawDeleter
+            )
+            cacheState.populated = false
+            cacheState.cachedValue = nil
+            cacheState.rawLoader = load
+            cacheState.rawSaver = save
+            cacheState.rawDeleter = delete
+            return snapshot
+        }
+        defer {
+            cacheState.lock.withLock {
+                cacheState.populated = prev.populated
+                cacheState.cachedValue = prev.cachedValue
+                cacheState.rawLoader = prev.loader
+                cacheState.rawSaver = prev.saver
+                cacheState.rawDeleter = prev.deleter
+            }
+        }
+        return try body()
     }
 }
 
@@ -142,7 +274,22 @@ struct AgyCLIBackend: ModelBackend {
         return text
     }
 
-    static func locate() -> String? { AgentPlatform.antigravity.executablePath }
+    private static let locatorCache = CLILocatorCache(ttl: 60)
+
+    static func locate() -> String? {
+        locate(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    static func locate(at now: TimeInterval, scanner: (() -> String?)? = nil) -> String? {
+        locatorCache.resolve(now: now) {
+            if let scanner { return scanner() }
+            return AgentPlatform.antigravity.executablePath
+        }
+    }
+
+    static func invalidateLocateCache() {
+        locatorCache.invalidate()
+    }
 
     static func run(_ exe: String, _ args: [String], timeout: Double) async throws -> (status: Int32, out: String, err: String) {
         try await ClaudeCLIBackend.run(exe, args, timeout: timeout, label: "agy")
@@ -308,8 +455,25 @@ struct ClaudeCLIBackend: ModelBackend {
         return text
     }
 
-    /// PATH 上的 claude 优先（用户自己的），再看常见安装位置（App 从 Finder 启动时 PATH 很短）。
+    private static let locatorCache = CLILocatorCache(ttl: 60)
+
+    /// PATH 上的 claude 优先（用户自己的），再看常见安装位置（App 从 Finder 启动时 PATH 很短）；结果按 60s TTL 缓存。
     static func locate() -> String? {
+        locate(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    static func locate(at now: TimeInterval, scanner: (() -> String?)? = nil) -> String? {
+        locatorCache.resolve(now: now) {
+            if let scanner { return scanner() }
+            return scanExecutablePath()
+        }
+    }
+
+    static func invalidateLocateCache() {
+        locatorCache.invalidate()
+    }
+
+    private static func scanExecutablePath() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var candidates = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { "\($0)/claude" }
         candidates += [home + "/.local/bin/claude", home + "/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]

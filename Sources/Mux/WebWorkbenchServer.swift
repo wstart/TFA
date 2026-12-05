@@ -84,7 +84,7 @@ final class WebWorkbenchServer: @unchecked Sendable {
     }
 
     private static let maxHeaderBytes = 64 * 1024
-    private static let maxBodyBytes = 10 * 1024 * 1024
+    static let maxBodyBytes = 24 * 1024 * 1024
     private static let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
 
     private let staticRoot: URL?

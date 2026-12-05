@@ -64,10 +64,20 @@ export interface SendToRouterResponse {
     | 'sent_to_terminal'
     | 'failed';
   direct_reply?: DirectReplyDTO | null;
+  task_id?: number | null;
   task_ids?: number[];
   auto_assigned?: boolean;
   ticket_id?: number;
 }
+
+export interface SnapshotUnchangedResponse {
+  unchanged: true;
+  signature: string;
+}
+
+export type SnapshotFetchResponse =
+  | (SnapshotDTO & { unchanged?: false })
+  | SnapshotUnchangedResponse;
 
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
@@ -131,12 +141,30 @@ export async function uploadInputAttachment(
 
 export function sendToRouter(
   payload: string | SendToRouterPayload,
+  options?: Omit<SendToRouterPayload, 'text'>,
 ): Promise<SendToRouterResponse> {
   const body: SendToRouterPayload =
-    typeof payload === 'string' ? { text: payload } : payload;
+    typeof payload === 'string'
+      ? { ...options, text: payload }
+      : { ...options, ...payload };
   return requestJSON<SendToRouterResponse>('/api/router/send', {
     method: 'POST',
     body,
+  });
+}
+
+export function fetchSnapshot(): Promise<SnapshotDTO>;
+export function fetchSnapshot(knownSig?: string): Promise<SnapshotFetchResponse>;
+export function fetchSnapshot(knownSig?: string): Promise<SnapshotFetchResponse> {
+  const sig = knownSig?.trim();
+  const path = sig ? `/api/snapshot?sig=${encodeURIComponent(sig)}` : '/api/snapshot';
+  return requestJSON<SnapshotFetchResponse>(path);
+}
+
+export function retryTicket(ticketId: number): Promise<{ ok: boolean }> {
+  return requestJSON<{ ok: boolean }>(`/api/tickets/${ticketId}/action`, {
+    method: 'POST',
+    body: { action: 'retry', text: '' },
   });
 }
 
@@ -261,7 +289,9 @@ export const api = {
 
   authLogout: () => requestJSON<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
-  snapshot: () => requestJSON<SnapshotDTO>('/api/snapshot'),
+  snapshot: fetchSnapshot,
+
+  fetchSnapshot,
 
   taskDetail: (id: number) => requestJSON<TaskDetailResponse>(`/api/tasks/${id}`),
 
@@ -298,13 +328,20 @@ export const api = {
 
   assignTask: (
     id: number,
-    payload: {
-      scope: string;
-      allocations: Array<{ ord: number; assignee: string }>;
-      one_ticket: boolean;
-    },
+    payload:
+      | Array<{ ord: number; assignee: string }>
+      | {
+          scope?: string;
+          allocations: Array<{ ord: number; assignee: string }>;
+          one_ticket?: boolean;
+        },
   ) =>
-    requestJSON<{ ok: boolean }>(`/api/tasks/${id}/assign`, { method: 'POST', body: payload }),
+    requestJSON<{ ok: boolean }>(`/api/tasks/${id}/assign`, {
+      method: 'POST',
+      body: Array.isArray(payload)
+        ? { allocations: payload, one_ticket: true }
+        : { one_ticket: true, ...payload },
+    }),
 
   addTaskItems: (id: number, texts: string[]) =>
     requestJSON<{ ok: boolean }>(`/api/tasks/${id}/items`, {
@@ -359,6 +396,8 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
+
+  retryTicket,
 
   ticketAction: (
     ticketId: number,

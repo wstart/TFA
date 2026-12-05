@@ -63,6 +63,60 @@ struct FinishPlan: Equatable {
     var echo: String {
         branches.isEmpty ? "已完成" : "已完成 · " + branches.map(\.branch).joined(separator: "、") + " 已合并到 " + target
     }
+
+    /// 在后台线程加载每个待合并分支的文件数、增删行数及工作目录未提交文件数。
+    static func loadBranchStats(
+        branches: [Branch],
+        view: TaskView?,
+        ticketsFallback: [TicketView] = []
+    ) async -> [Int64: FinishBranchDiffStat] {
+        let inputs: [(ticketID: Int64, repo: String, branch: String, dir: String)] = branches.compactMap { b in
+            let t = view?.ticket(b.ticketID)?.ticket ?? ticketsFallback.first(where: { $0.id == b.ticketID })?.ticket
+            let repo = t.map {
+                !$0.repo.isEmpty ? $0.repo : (!$0.dir.isEmpty ? $0.dir : (view?.task.scope ?? ""))
+            } ?? (view?.task.scope ?? "")
+            guard !repo.isEmpty else { return nil }
+            return (b.ticketID, repo, b.branch, t?.dir ?? "")
+        }
+        guard !inputs.isEmpty else { return [:] }
+        return await Task.detached(priority: .userInitiated) {
+            var out: [Int64: FinishBranchDiffStat] = [:]
+            for item in inputs {
+                let res = TaskDiff.load(repo: item.repo, branch: item.branch, dir: item.dir)
+                if let stat = FinishBranchDiffStat(diffResult: res) {
+                    out[item.ticketID] = stat
+                }
+            }
+            return out
+        }.value
+    }
+}
+
+/// 确认单上单条分支的轻量改动统计与未提交警告数据。
+struct FinishBranchDiffStat: Equatable, Sendable {
+    var fileCount: Int
+    var added: Int
+    var removed: Int
+    var uncommitted: Int
+
+    init(fileCount: Int, added: Int, removed: Int, uncommitted: Int = 0) {
+        self.fileCount = fileCount
+        self.added = added
+        self.removed = removed
+        self.uncommitted = uncommitted
+    }
+
+    init?(diffResult r: TaskDiffResult) {
+        guard r.error == nil else { return nil }
+        self.fileCount = r.files.count
+        self.added = r.added
+        self.removed = r.removed
+        self.uncommitted = r.uncommitted
+    }
+
+    var uncommittedBadgeText: String? {
+        uncommitted > 0 ? "有 \(uncommitted) 处未提交改动" : nil
+    }
 }
 
 /// 只依赖任务号：清单行和任务卡都用 `.sheet(item: $finishing) { TaskFinishSheet(taskID: $0.taskID) }` 呈现同一张单。
@@ -71,13 +125,15 @@ struct TaskFinishSheet: View {
     @Environment(\.dismiss) private var dismiss
     let taskID: Int64
     @State private var plan: FinishPlan?
+    @State private var branchStats: [Int64: FinishBranchDiffStat]
     @State private var error: String?
     @State private var running = false
 
-    /// `plan` 给了就不去问引擎 / git（快照、测试）。
-    init(taskID: Int64, plan: FinishPlan? = nil) {
+    /// `plan` 给了就不去问引擎（快照、测试）；未预先传入 `initialBranchStats` 时仍会在后台读取分支改动统计。
+    init(taskID: Int64, plan: FinishPlan? = nil, initialBranchStats: [Int64: FinishBranchDiffStat] = [:]) {
         self.taskID = taskID
         _plan = State(initialValue: plan)
+        _branchStats = State(initialValue: initialBranchStats)
     }
 
     var body: some View {
@@ -89,14 +145,7 @@ struct TaskFinishSheet: View {
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
                         Text("要合并的分支").font(Theme.Font.sectionHeader).foregroundStyle(Theme.textTertiary)
                         ForEach(plan.branches, id: \.ticketID) { b in
-                            HStack(spacing: Theme.Space.md) {
-                                Text(b.branch).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.textPrimary)
-                                    .padding(.horizontal, 7).frame(height: 22)
-                                    .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
-                                Text("工单 #\(b.ticketID) \(b.title)").font(.callout).foregroundStyle(Theme.textSecondary).lineLimit(1)
-                            }
-                            .accessibilityElement(children: .combine)
+                            branchRow(b)
                         }
                         HStack(spacing: Theme.Space.sm) {
                             Image(systemName: "arrow.turn.down.right").font(.system(size: 11)).foregroundStyle(Theme.textTertiary)
@@ -137,11 +186,99 @@ struct TaskFinishSheet: View {
                          shortcut: KeyboardShortcut(.return, modifiers: .command)) { confirm(sa) }
         }
         .padding(Theme.Space.xl)
-        .frame(width: 460)
-        .task {
-            guard plan == nil else { return }
-            if let p = await sa.finishPlan(taskID) { plan = p } else { error = "任务 A-\(taskID) 不在清单里" }
+        .frame(width: 520)
+        .task(id: taskID) {
+            if plan == nil {
+                if let p = await sa.finishPlan(taskID) {
+                    plan = p
+                } else {
+                    error = "任务 A-\(taskID) 不在清单里"
+                    return
+                }
+            }
+            guard let currentPlan = plan else { return }
+            let missing = currentPlan.branches.filter { branchStats[$0.ticketID] == nil }
+            guard !missing.isEmpty else { return }
+            let loaded = await FinishPlan.loadBranchStats(
+                branches: missing,
+                view: sa.task(taskID),
+                ticketsFallback: sa.views
+            )
+            for (tid, stat) in loaded {
+                branchStats[tid] = stat
+            }
         }
+    }
+
+    private func branchRow(_ b: FinishPlan.Branch) -> some View {
+        let stat = branchStats[b.ticketID]
+        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack(spacing: Theme.Space.sm) {
+                Text(b.branch)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                Text("工单 #\(b.ticketID) \(b.title)")
+                    .font(.callout)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let stat {
+                    HStack(spacing: 5) {
+                        Text("\(stat.fileCount) 个文件")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.textTertiary)
+                        Text("+\(stat.added)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.Status.positive)
+                        Text("−\(stat.removed)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Theme.Status.error)
+                    }
+                    .fixedSize()
+                }
+                Button {
+                    let targetTaskID = taskID
+                    let targetTicketID = b.ticketID
+                    if appModel.worklistDiffTicketID == targetTicketID, appModel.worklistTaskID == targetTaskID {
+                        appModel.worklistDiffTicketID = nil
+                    }
+                    dismiss()
+                    appModel.showTaskDiff(task: targetTaskID, ticket: targetTicketID)
+                } label: {
+                    Text("看改动")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("关闭确认单并在任务卡上查看分支 \(b.branch) 的代码改动")
+                .accessibilityLabel("看工单 #\(b.ticketID) 的改动")
+            }
+            if let badge = stat?.uncommittedBadgeText {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .accessibilityHidden(true)
+                    Text(badge)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Theme.Status.attention)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Theme.Status.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.Status.attention.opacity(0.30), lineWidth: 1))
+                .accessibilityLabel("警告：分支 \(b.branch) \(badge)")
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     /// 现有 `approveTask`：全部合并成功才结束任务，runtime 把「已完成 · …」回声给清单行（3A）；合不了（`mergeError`）或

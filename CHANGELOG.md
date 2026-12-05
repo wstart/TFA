@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-05
+
+### 修复与稳定性
+- **根治 macOS 26 `UpdateCycle` 主线程重入崩溃（`EXC_BAD_ACCESS`）**：
+  - 将 `TmuxServer`、`SuperagentDriver`、`AxisModel` 与 `PtyMonitor` 的短命子进程统一收敛到 `TmuxServer.runSubprocess`，主线程调用时强制在后台并发线程等待 `Process.waitUntilExit()`（通过内核 `DispatchSemaphore` 同步且并发排空 `stderr`），彻底阻断主线程泵送 `CFRunLoopGetMain()` 导致的 `UC::DriverCore::continueProcessing()` 重入崩溃。
+  - 将 `AppModel.hasLiveLocalTmuxSession` 与 `takenLocalSessionNames` 升级为基于后台心跳与 Pass 快照维护的 `O(1)` 纯内存读取，消除 SwiftUI `View.body` 布局期的子进程调用；新增真实 `CFRunLoopObserver` 零重入回归测试。
+
+### 性能与底层治理（第 1 轮 10 项优化）
+- **SQLite 查询批处理与索引补齐**：`Engine.views()` / `taskViews()` 改用批量 `latestAssignments` / `undeliveredCounts`（120+ 次 N+1 查询压缩至 2 条 SQL）；为 `trigger` / `ticket` / `relay` 补齐 5 个二级索引，合并 `settings()` / `orgSettings()` 批量 KV 读取，新增冷启动 `backfillItemSummariesIfNeeded()` 幂等跳过标记。
+- **空闲轮询与守护进程收敛**：修复 `SuperagentRuntime.pass()` 在主管在线时永久击穿待机短路与无变更全库重载，修复 `KnowledgeWorker` 对已关闭窗格工单每 15 秒死循环 fork `tmux`；`WarmAgyStreamDaemon` 改为仅 `.fastAgy` 档位预热 + 10 分钟空闲自动回收 + 2MB 行缓冲上限与 `O(N)` 游标解析；为钥匙串 API Key 与 CLI 路径探测新增内存缓存。
+- **120Hz 渲染、终端流与磁盘自动回收**：`ConnectionSession` 高频输出合并为单守候 `Task`，`ProcessLog` 移交后台串行队列异步落盘，`SessionStore` 新增批量单事务提交；探索图谱 `ProjectedGraph` 接入签名记忆化（平移/悬停 0 重排），流式 Markdown 引入 `LocalPathProbeCache` 跳过 `/Volumes/` 主线程 `stat()` 阻塞；新增 `~/.tfa/inbox/`、`pipes/` 过期孤儿文件与历史归档自动清理（移除未发附件即时删盘）。
+
+### 界面与工作台交互升级（第 2 轮 10 项 + 5 项界面重塑）
+- **宽屏纸面双栏与单一项目锚点**：主内容区 `≥ 1180pt` 时点击任务展开「左 42% 实时清单 + 右 58% 任务卡检视」主从分栏（支持 `↑/↓` 连续联动浏览与一键全屏展开）；去除侧栏头与 `FilterRow` 三处重复的项目筛选器，确立左侧「项目」区为唯一锚点并为有待办项目点亮 6pt 琥珀红点，清单页头升级为可点击的「今日脉搏」。
+- **输入舱渐进式降噪与无终端实况微脉搏**：空闲态主管输入舱收敛为 `44pt` 单行纸面命令条（首屏释放 ~120pt），点击 / `⌘L` / 拖入文件平滑展开完整多行输入舱；「进行中」任务行基于内存状态渲染炭黑三柱均衡器与 1 行等宽最新终端输出，悬停一键拉开底部原位窥视抽屉。
+- **任务卡按阶段重排、吸顶决策条与键盘流闭环**：待评审/已完成态将交付总结、清单与 Diff 置前并默认折叠原始需求，简单单链路任务探索图谱默认收为 1 行摘要条；`NextStepBanner` 滚出视口时自动贴合 `38pt` 吸顶决策条并支持横幅内原位单行回车快回；补齐清单返回焦点恢复与 `⌘↩` 主动作、「需要你」无分支交付批量完成、待分配行单角色一键快派、`TaskFinishSheet` 变更统计与未提交预警、原位窥视抽屉待评审通过/打回与多会话快切、`⌘K` 二级修饰键（`⌘↵`/`⌥↵`）及知识库全键盘浏览与一键发给主管。
+
+### 智能路由、CLI 与 Web 工作台全端对齐（第 3 轮 10 项优化）
+- **多轮上下文感知与 90%+ 自动直派可逆化**：`DirectInputRouter` 注入 30 分钟内上一轮主管速答与聚焦任务上下文，新增 `#A-<id>` / `A-<id>:` 零大模型耗时快径；输入舱在「全部项目」下自动接入四级 `inferProjectDirectory` 推导目录并解析正文内联 `@项目名` / `#A-xx` / `#K-xx`；`>= 90%` 自动直派回声显式展示角色/目录并提供 12 秒内一键「撤回改派」；原生 `AssignSheet` 与 Web `AssignModal` 均补齐「未定（取消分配）」。
+- **CLI 安全守卫与 Web 工作台修复升级**：`tfa report` 与 `tfa read ticket` 即时暴露待处理 `input-<seq>.md` 路径实现零停机续做，`tfa in` 支持 `--attach last` 追投并自动挂载同目录置顶经验，`tfa task approve` 默认执行与 GUI 一致的脏工作区校验与 `--no-ff` 分支安全合入；修复 `WebWorkbenchServer` `10MB` 截断 `15MB` 附件上传的 `413` Bug（提升至 `24MB`），补齐 Web 端 `delivery`/`stalled` 恢复按钮、`@项目` 选择与详情页追问条，并上线 `/api/snapshot?sig=` 增量签名短路降耗。
+
 ## [0.27.0] — 2026-12-04
 
 ### 新增

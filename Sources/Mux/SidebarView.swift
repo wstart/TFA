@@ -75,7 +75,19 @@ struct SidebarView: View {
         let path: String
         let name: String
         let openCount: Int
+        let needsYouCount: Int
         var id: String { path }
+    }
+
+    /// 按项目目录统计当前打开且需要你处理的任务数（供侧栏项目琥珀点徽标与单元测试直接复用）。
+    static func projectNeedCounts(from tasks: [TaskView]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for tv in tasks where tv.task.isOpen && tv.task.syncState != "claimable" && !tv.needsYou.isEmpty {
+            let scope = tv.task.scope.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !scope.isEmpty else { continue }
+            counts[scope, default: 0] += 1
+        }
+        return counts
     }
 
     private var projectItems: [SidebarProjectItem] {
@@ -85,6 +97,7 @@ struct SidebarView: View {
         for tv in sa.openTasks where !tv.task.scope.isEmpty {
             openByScope[tv.task.scope, default: 0] += 1
         }
+        let needsYouByScope = Self.projectNeedCounts(from: sa.tasks)
         var seen: Set<String> = []
         var items: [SidebarProjectItem] = []
 
@@ -92,13 +105,28 @@ struct SidebarView: View {
             let p = ws.path.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !p.isEmpty, seen.insert(p).inserted else { continue }
             let displayName = ws.name.isEmpty ? WorklistSections.projectName(p) : ws.name
-            items.append(SidebarProjectItem(path: p, name: displayName, openCount: openByScope[p] ?? 0))
+            items.append(SidebarProjectItem(
+                path: p,
+                name: displayName,
+                openCount: openByScope[p] ?? 0,
+                needsYouCount: needsYouByScope[p] ?? 0
+            ))
         }
         for p in WorklistSections.projects(sa.tasks) where seen.insert(p).inserted {
-            items.append(SidebarProjectItem(path: p, name: WorklistSections.projectName(p), openCount: openByScope[p] ?? 0))
+            items.append(SidebarProjectItem(
+                path: p,
+                name: WorklistSections.projectName(p),
+                openCount: openByScope[p] ?? 0,
+                needsYouCount: needsYouByScope[p] ?? 0
+            ))
         }
         if let active = appModel.worklistProjectFilter, !active.isEmpty, seen.insert(active).inserted {
-            items.append(SidebarProjectItem(path: active, name: WorklistSections.projectName(active), openCount: openByScope[active] ?? 0))
+            items.append(SidebarProjectItem(
+                path: active,
+                name: WorklistSections.projectName(active),
+                openCount: openByScope[active] ?? 0,
+                needsYouCount: needsYouByScope[active] ?? 0
+            ))
         }
         return items
     }
@@ -120,8 +148,6 @@ struct SidebarView: View {
         let projects = projectItems
         VStack(spacing: 0) {
             SidebarHeader(
-                projectItems: projects.map { ($0.path, $0.name) },
-                onSelectProject: { selectProject($0) },
                 onAddHost: { sshHost = ""; sshUser = ""; sshPassword = ""; sshArgs = ""; showHostSheet = true },
                 onManageServers: { showServerSheet = true },
                 onManageProjects: { showProjects = true }
@@ -335,6 +361,7 @@ struct SidebarView: View {
                         icon: appModel.worklistProjectFilter == item.path ? "folder.fill" : "folder",
                         isSelected: appModel.worklistProjectFilter == item.path,
                         count: item.openCount > 0 ? item.openCount : nil,
+                        needsYouCount: item.needsYouCount,
                         helpText: item.path,
                         action: { selectProject(item.path) }
                     )
@@ -772,12 +799,10 @@ struct SidebarView: View {
     }
 }
 
-/// Top of the left panel: compact host/workspace selector on the left, contextual attention badge,
+/// Top of the left panel: compact host switcher on the left, contextual attention badge,
 /// and the prominent primary「+ 新建任务」button on the right.
 private struct SidebarHeader: View {
     @Environment(AppModel.self) private var appModel
-    let projectItems: [(path: String, name: String)]
-    let onSelectProject: (String?) -> Void
     let onAddHost: () -> Void
     let onManageServers: () -> Void
     let onManageProjects: () -> Void
@@ -786,14 +811,6 @@ private struct SidebarHeader: View {
 
     private var hasServers: Bool {
         appModel.knownHosts.contains { if case .ssh = $0 { return true }; return false }
-    }
-
-    private var activeProjectName: String? {
-        if let filterPath = appModel.worklistProjectFilter, !filterPath.isEmpty {
-            return projectItems.first(where: { $0.path == filterPath })?.name
-                ?? WorklistSections.projectName(filterPath)
-        }
-        return WorkspaceStore.shared.selected?.name
     }
 
     var body: some View {
@@ -831,8 +848,7 @@ private struct SidebarHeader: View {
     }
 
     private var scopeMenu: some View {
-        let currentFilter = appModel.worklistProjectFilter
-        return Menu {
+        Menu {
             Section("主机") {
                 ForEach(Array(appModel.knownHosts.enumerated()), id: \.offset) { _, host in
                     Button {
@@ -846,27 +862,11 @@ private struct SidebarHeader: View {
                     Button { onManageServers() } label: { Label("管理服务器…", systemImage: "server.rack") }
                 }
             }
-            Section("项目") {
-                Button {
-                    onSelectProject(nil)
-                } label: {
-                    Label("全部项目", systemImage: currentFilter == nil ? "checkmark" : "square.grid.2x2")
-                }
-                ForEach(projectItems, id: \.path) { item in
-                    Button {
-                        onSelectProject(item.path)
-                    } label: {
-                        Label(item.name, systemImage: currentFilter == item.path ? "checkmark" : "folder")
-                    }
-                }
-                Divider()
-                Button { onManageProjects() } label: { Label("管理项目…", systemImage: "folder.badge.gearshape") }
-            }
+            Divider()
+            Button { onManageProjects() } label: { Label("管理项目工作区…", systemImage: "folder.badge.gearshape") }
         } label: {
             let host = hostName(appModel.currentHost)
-            let project = activeProjectName
             ViewThatFits(in: .horizontal) {
-                scopeLabel(host, detail: project)
                 scopeLabel(host)
                 scopeLabel(host, truncates: true)
                 scopeLabel(nil)
@@ -877,7 +877,7 @@ private struct SidebarHeader: View {
             .background(scopeHovered ? Theme.surface : Color.clear,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
             .overlay {
-                if scopeHovered || project != nil {
+                if scopeHovered {
                     RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border, lineWidth: 1)
                 }
             }
@@ -887,13 +887,13 @@ private struct SidebarHeader: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .onHover { scopeHovered = $0 }
-        .help(activeProjectName.map { "\(hostName(appModel.currentHost)) · \($0) — 切换主机与项目" } ?? "切换主机与项目")
+        .help("\(hostName(appModel.currentHost)) — 切换本机 / SSH 主机与管理项目工作区")
     }
 
-    /// One wording of the scope label: host glyph with a status dot, then (if any) the title, an
-    /// optional muted detail and the menu chevron. Whole words unless `truncates`, which may cut the
-    /// title down to about two characters.
-    private func scopeLabel(_ title: String?, detail: String? = nil, truncates: Bool = false) -> some View {
+    /// One wording of the host label: host glyph with a status dot, then (if any) the host name
+    /// and the menu chevron. Whole words unless `truncates`, which may cut the title down to about
+    /// two characters.
+    private func scopeLabel(_ title: String?, truncates: Bool = false) -> some View {
         HStack(spacing: Theme.Space.xs) {
             Image(systemName: appModel.currentHost.icon)
                 .font(.system(size: 12, weight: .semibold))
@@ -912,13 +912,6 @@ private struct SidebarHeader: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: !truncates, vertical: false)
                     .frame(idealWidth: truncates ? 28 : nil, alignment: .leading)
-                if let detail {
-                    Text("· \(detail)")
-                        .font(Theme.Font.rowSubtitle)
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
             }
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 8, weight: .bold))
@@ -1361,8 +1354,19 @@ private struct SidebarProjectNavRow: View {
     let icon: String
     let isSelected: Bool
     let count: Int?
+    var needsYouCount: Int = 0
     let helpText: String
     let action: () -> Void
+
+    private var accessibilitySummary: String {
+        if needsYouCount > 0 {
+            if let count, count > 0 {
+                return "\(title)，\(needsYouCount) 件需要你，\(count) 项未完成"
+            }
+            return "\(title)，\(needsYouCount) 件需要你"
+        }
+        return count.map { "\(title)，\($0) 项未完成" } ?? title
+    }
 
     var body: some View {
         Button(action: action) {
@@ -1377,7 +1381,18 @@ private struct SidebarProjectNavRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: Theme.Space.xs)
-                if let count, count > 0 {
+                if needsYouCount > 0 {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Theme.Status.attention)
+                            .frame(width: 6, height: 6)
+                        Text("\(needsYouCount)")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .contentTransition(.numericText())
+                            .foregroundStyle(Theme.Status.attention)
+                            .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: needsYouCount)
+                    }
+                } else if let count, count > 0 {
                     Text("\(count)")
                         .font(.system(size: 11).monospacedDigit())
                         .contentTransition(.numericText())
@@ -1398,8 +1413,8 @@ private struct SidebarProjectNavRow: View {
         }
         .buttonStyle(PaperPressButtonStyle(hoverWash: !isSelected, cornerRadius: Theme.Radius.sm))
         .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: isSelected)
-        .help(helpText)
-        .accessibilityLabel(count.map { "\(title)，\($0) 项未完成" } ?? title)
+        .help(needsYouCount > 0 ? "\(helpText) · \(needsYouCount) 件需要你" : helpText)
+        .accessibilityLabel(accessibilitySummary)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }

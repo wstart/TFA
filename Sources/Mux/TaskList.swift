@@ -15,6 +15,8 @@ private enum NewTaskPulseTracker {
 
 /// 详情区的「我的工作」：`appModel.worklistTaskID` 为 nil 时在 清单 / 主管对话 / 知识库 间切换，否则显示那张任务卡（同一面板内推入，带返回）。
 struct WorklistView: View {
+    typealias WorklistTab = AppModel.WorklistTab
+
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingNewTask = false
@@ -35,10 +37,14 @@ struct WorklistView: View {
     @State private var onlineOrigin: String?
     @State private var project: String?
     @State private var showDone = false
-    /// 清单区的宽度：≥ 900 第三行显示来源 / 执行者 chips，< 720 行尾动作收进「…」菜单（Pass 1 / Pass 6）。
+    /// 宽屏左右分栏下用户手动点击「全屏展开」时置为 true；关闭任务卡后重置为 false。
+    @State private var fullScreenTaskCard = false
+    /// 外层内容区容器宽度：≥ 1180 且选中任务卡时进入主从分栏；单栏时 ≥ 900 显示来源 / 执行者 chips，< 720 行尾动作收进「…」菜单。
     @State private var width: CGFloat = 980
     /// 键盘焦点所在的行：↑↓ 移动、回车打开任务卡（Pass 6）。
     @FocusState private var focusedRow: Int64?
+    /// 最近打开过的任务卡 id：从任务卡返回清单时恢复 `focusedRow`，以便直接按 ↑/↓ 继续导航（R2-01）。
+    @State private var lastOpenedTaskID: Int64?
     /// 行内回声（3A）：有回声的行原地停住（分区、位置、当时的样子），回声消失才归位。
     @State private var holds: [Int64: WorklistSections.Hold] = [:]
     /// 上一份任务列表：回声到来时任务多半已经变了（通过 → 已完成），停住的位置要按变化前的算。
@@ -74,6 +80,9 @@ struct WorklistView: View {
         return pulseTrackedBody
             .onAppear {
                 previousTasks = sa.tasks
+                if let id = appModel.worklistTaskID {
+                    lastOpenedTaskID = id
+                }
                 syncProjectFromAppModel()
                 consumeNewTaskSeed()
                 consumeNewTaskPulse()
@@ -108,14 +117,41 @@ struct WorklistView: View {
                     searching = false
                     search = ""
                 }
+                if tab != .tasks && appModel.worklistTaskID != nil {
+                    appModel.worklistTaskID = nil
+                }
                 appModel.syncEmbeddedRouterViewing()
             }
-            .onChange(of: appModel.worklistTaskID) { _, _ in
+            .onChange(of: appModel.worklistTaskID) { oldID, newID in
                 appModel.syncEmbeddedRouterViewing()
+                if let newID {
+                    lastOpenedTaskID = newID
+                } else {
+                    fullScreenTaskCard = false
+                    if let oldID {
+                        let recorded = lastOpenedTaskID ?? oldID
+                        lastOpenedTaskID = recorded
+                        if appModel.worklistTab == .tasks {
+                            let target = Self.restoredFocusRow(lastOpenedTaskID: recorded, in: currentOrderedTaskIDs())
+                            focusedRow = target
+                            DispatchQueue.main.async {
+                                guard appModel.worklistTaskID == nil, appModel.worklistTab == .tasks else { return }
+                                focusedRow = Self.restoredFocusRow(lastOpenedTaskID: recorded, in: currentOrderedTaskIDs())
+                            }
+                        }
+                    }
+                }
             }
             .onChange(of: appModel.routerInputFocusPulse) { _, _ in
-                guard appModel.worklistTaskID == nil, appModel.worklistTab == .tasks else { return }
-                if appModel.worklistNavFocus != .active {
+                let listVisible = appModel.worklistTaskID == nil
+                    || Self.shouldUseSplitInspector(
+                        contentWidth: width,
+                        selectedTaskID: appModel.worklistTaskID,
+                        tab: appModel.worklistTab,
+                        fullScreenCard: fullScreenTaskCard
+                    )
+                guard listVisible, appModel.worklistTab == .tasks else { return }
+                if appModel.worklistNavFocus != .active && appModel.worklistNavFocus != .inbox {
                     Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
                         appModel.worklistNavFocus = .active
                     }
@@ -125,7 +161,14 @@ struct WorklistView: View {
                 }
             }
             .onChange(of: appModel.worklistSearchTogglePulse) { _, _ in
-                guard appModel.worklistTaskID == nil, appModel.worklistTab != .router else { return }
+                let listVisible = appModel.worklistTaskID == nil
+                    || Self.shouldUseSplitInspector(
+                        contentWidth: width,
+                        selectedTaskID: appModel.worklistTaskID,
+                        tab: appModel.worklistTab,
+                        fullScreenCard: fullScreenTaskCard
+                    )
+                guard listVisible, appModel.worklistTab != .router else { return }
                 Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
                     if searching {
                         searching = false
@@ -139,18 +182,160 @@ struct WorklistView: View {
             }
     }
 
+    static func shouldUseSplitInspector(
+        contentWidth: CGFloat,
+        selectedTaskID: Int64?,
+        tab: WorklistTab,
+        fullScreenCard: Bool
+    ) -> Bool {
+        contentWidth >= 1180 && selectedTaskID != nil && tab == .tasks && !fullScreenCard
+    }
+
     private var contentStack: some View {
-        VStack(spacing: 0) {
-            if let id = appModel.worklistTaskID {
-                taskDetailContent(id: id)
-                    .transition(.opacity)
-            } else {
-                tabRootContent
+        GeometryReader { proxy in
+            let containerWidth = proxy.size.width > 0 ? proxy.size.width : width
+            let useSplit = Self.shouldUseSplitInspector(
+                contentWidth: containerWidth,
+                selectedTaskID: appModel.worklistTaskID,
+                tab: appModel.worklistTab,
+                fullScreenCard: fullScreenTaskCard
+            )
+            Group {
+                if useSplit, let id = appModel.worklistTaskID {
+                    splitInspectorContent(id: id, containerWidth: containerWidth)
+                        .transition(.opacity)
+                } else if let id = appModel.worklistTaskID {
+                    taskDetailContent(id: id, containerWidth: containerWidth)
+                        .transition(.opacity)
+                } else {
+                    tabRootContent(paneWidth: containerWidth, isSplit: false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                if newWidth > 0, abs(width - newWidth) > 0.5 {
+                    width = newWidth
+                }
             }
         }
     }
 
-    private func taskDetailContent(id: Int64) -> some View {
+    private func splitInspectorContent(id: Int64, containerWidth: CGFloat) -> some View {
+        let leftWidth = min(max(containerWidth * 0.42, 440), 560)
+        return HStack(spacing: 0) {
+            tabRootContent(paneWidth: leftWidth, isSplit: true)
+                .frame(width: leftWidth)
+                .frame(maxHeight: .infinity)
+            Rectangle()
+                .fill(Theme.border)
+                .frame(width: 1)
+                .accessibilityHidden(true)
+            splitDetailPane(id: id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onExitCommand {
+            guard !searching else { return }
+            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                appModel.worklistTaskID = nil
+            }
+        }
+    }
+
+    private func splitDetailPane(id: Int64) -> some View {
+        let sa = appModel.superagent
+        let subtitle = sa.task(id)?.headerStatus(now: Date()) ?? "找不到该任务。"
+        return VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: Theme.Space.sm) {
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "list.bullet.clipboard")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.brand)
+                    Text("任务 A-\(id)")
+                        .font(Theme.Font.headerTitle)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                if !subtitle.isEmpty {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textTertiary)
+                        .accessibilityHidden(true)
+                    Text(subtitle)
+                        .font(Theme.Font.headerMeta)
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: Theme.Space.sm)
+                Button {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        fullScreenTaskCard = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("全屏展开")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("全屏展开任务卡")
+                .accessibilityLabel("全屏展开任务卡")
+
+                Button {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        appModel.worklistTaskID = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("关闭详情栏 (Esc)")
+                .accessibilityLabel("关闭详情栏")
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 44)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.canvas)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
+
+            if let tv = sa.task(id) {
+                TaskCard(view: tv, assign: { assigning = tv })
+                    .id(tv.id)
+            } else {
+                VStack(spacing: Theme.Space.lg) {
+                    Text("找不到任务 A-\(id)，可能已删除或尚未同步。")
+                        .font(Theme.Font.emptyBody)
+                        .foregroundStyle(Theme.textTertiary)
+                    Button("关闭详情栏") {
+                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                            appModel.worklistTaskID = nil
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Theme.canvas)
+    }
+
+    private func taskDetailContent(id: Int64, containerWidth: CGFloat) -> some View {
         let sa = appModel.superagent
         return VStack(spacing: 0) {
             ToolHeaderBar(icon: "list.bullet.clipboard", title: "任务 A-\(id)",
@@ -169,6 +354,30 @@ struct WorklistView: View {
                 .accessibilityLabel("返回我的工作")
                 .keyboardShortcut("[", modifiers: .command)
             }, trailing: {
+                if containerWidth >= 1180 {
+                    Button {
+                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                            fullScreenTaskCard = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("分栏视图")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                    .help("切回左右分栏视图")
+                    .accessibilityLabel("分栏视图")
+                }
                 WebWorkbenchHeaderButton()
             })
             if let tv = sa.task(id) {
@@ -190,90 +399,93 @@ struct WorklistView: View {
         }
     }
 
-    @ViewBuilder
-    private var tabRootContent: some View {
+    private func tabRootContent(paneWidth: CGFloat, isSplit: Bool) -> some View {
         let sa = appModel.superagent
         let tab = appModel.worklistTab
-        WorklistHeader(empty: sa.loaded && sa.tasks.isEmpty && holds.isEmpty) {
-            if tab != .router {
-                let inKB = tab == .knowledge
-                if searching {
-                    TextField(inKB ? "搜索知识库" : "搜索任务", text: $search)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 180)
-                        .focused($searchFieldFocused)
-                        .onExitCommand {
-                            Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                                searching = false
+        return VStack(spacing: 0) {
+            WorklistHeader(empty: sa.loaded && sa.tasks.isEmpty && holds.isEmpty, compactChrome: isSplit) {
+                if tab != .router {
+                    let inKB = tab == .knowledge
+                    if searching {
+                        TextField(inKB ? "搜索知识库" : "搜索任务", text: $search)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: isSplit ? 130 : 180)
+                            .focused($searchFieldFocused)
+                            .onExitCommand {
+                                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                                    searching = false
+                                    search = ""
+                                    searchFieldFocused = false
+                                }
+                            }
+                            .accessibilityLabel(inKB ? "搜索知识库" : "搜索任务")
+                            .transition(Theme.Motion.reveal(edge: .trailing, reduceMotion: reduceMotion))
+                    }
+                    Button {
+                        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                            searching.toggle()
+                            if searching {
+                                DispatchQueue.main.async { searchFieldFocused = true }
+                            } else {
                                 search = ""
                                 searchFieldFocused = false
                             }
                         }
-                        .accessibilityLabel(inKB ? "搜索知识库" : "搜索任务")
-                        .transition(Theme.Motion.reveal(edge: .trailing, reduceMotion: reduceMotion))
-                }
-                Button {
-                    Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
-                        searching.toggle()
-                        if searching {
-                            DispatchQueue.main.async { searchFieldFocused = true }
-                        } else {
-                            search = ""
-                            searchFieldFocused = false
-                        }
+                    } label: {
+                        Image(systemName: searching ? "xmark" : "magnifyingglass")
+                            .contentTransition(.symbolEffect(.replace))
                     }
-                } label: {
-                    Image(systemName: searching ? "xmark" : "magnifyingglass")
-                        .contentTransition(.symbolEffect(.replace))
+                    .help(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
+                    .accessibilityLabel(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
                 }
-                .help(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
-                .accessibilityLabel(searching ? "关闭搜索" : (inKB ? "搜索知识库" : "搜索任务"))
-            }
-            if tab == .knowledge {
+                if tab == .knowledge {
+                    Button {
+                        showingNewKnowledge = true
+                    } label: {
+                        Label("经验", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("手动沉淀一条项目经验或避坑指南")
+                    .accessibilityLabel("记一条经验")
+                } else {
+                    Button {
+                        activeSeed = nil
+                        showingNewTask = true
+                    } label: {
+                        Label("任务", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help("新建任务")
+                    .accessibilityLabel("新建任务")
+                }
+                if !isSplit {
+                    WebWorkbenchHeaderButton()
+                }
                 Button {
-                    showingNewKnowledge = true
+                    appModel.openWorklistSettings()
                 } label: {
-                    Label("经验", systemImage: "plus")
+                    Image(systemName: "gearshape")
                 }
-                .buttonStyle(.borderedProminent)
-                .help("手动沉淀一条项目经验或避坑指南")
-                .accessibilityLabel("记一条经验")
-            } else {
-                Button {
-                    activeSeed = nil
-                    showingNewTask = true
-                } label: {
-                    Label("任务", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .help("新建任务")
-                .accessibilityLabel("新建任务")
+                .help("设置：主管终端、组织、工作流、角色、规则、定时任务、记录")
+                .accessibilityLabel("清单设置")
             }
-            WebWorkbenchHeaderButton()
-            Button {
-                appModel.openWorklistSettings()
-            } label: {
-                Image(systemName: "gearshape")
+            switch tab {
+            case .tasks:
+                list(paneWidth: paneWidth, isSplit: isSplit)
+                    .transition(.opacity)
+            case .router:
+                EmbeddedRouterTerminalView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .knowledge:
+                KnowledgeBrowserView(search: search, showingNewEntry: $showingNewKnowledge)
+                    .transition(.opacity)
             }
-            .help("设置：主管终端、组织、工作流、角色、规则、定时任务、记录")
-            .accessibilityLabel("清单设置")
-        }
-        switch tab {
-        case .tasks:
-            list
-                .transition(.opacity)
-        case .router:
-            EmbeddedRouterTerminalView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .knowledge:
-            KnowledgeBrowserView(search: search, showingNewEntry: $showingNewKnowledge)
-                .transition(.opacity)
         }
     }
 
     // MARK: 清单
 
-    private var list: some View {
+    private func list(paneWidth: CGFloat, isSplit: Bool) -> some View {
         let sa = appModel.superagent
         let navFocus = appModel.worklistNavFocus
         let activeProject = originFilter == .online ? nil : project
@@ -308,7 +520,7 @@ struct WorklistView: View {
             case .done: return sections.done.map(\.id)
             }
         }()
-        let compact = width < 720, wide = width >= 900
+        let compact = paneWidth < 720, wide = paneWidth >= 900
         return ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 if let e = sa.setupError {
@@ -329,6 +541,7 @@ struct WorklistView: View {
                 } else {
                     switch navFocus {
                     case .inbox:
+                        EmbeddedRouterBar(onManualNewTask: { activeSeed = nil; showingNewTask = true })
                         if !sa.tasksNeedingYou.isEmpty || hasActiveFilter {
                             FilterRow(
                                 originFilter: $originFilter,
@@ -340,7 +553,6 @@ struct WorklistView: View {
                                 orgName: { sa.org.organizationName(for: $0) },
                                 filter: $filter,
                                 project: $project,
-                                projects: projects,
                                 hasActiveFilter: hasActiveFilter,
                                 onReset: { resetFilters() }
                             )
@@ -348,7 +560,7 @@ struct WorklistView: View {
                         if !sections.needsYou.isEmpty {
                             let count = sections.counts[.needsYou] ?? sections.needsYou.count
                             section(.needsYou, sections.needsYou, count: count, order: order, wide: wide, compact: compact,
-                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects, isSplit: isSplit)
                         } else {
                             inboxEmptyState(
                                 hasActiveFilter: hasActiveFilter,
@@ -373,7 +585,6 @@ struct WorklistView: View {
                                     orgName: { sa.org.organizationName(for: $0) },
                                     filter: $filter,
                                     project: $project,
-                                    projects: projects,
                                     hasActiveFilter: hasActiveFilter,
                                     onReset: { resetFilters() }
                                 )
@@ -393,10 +604,10 @@ struct WorklistView: View {
                                     let count = sections.counts[kind] ?? tasks.count
                                     if kind == .done {
                                         doneSection(tasks, count: count, order: order, wide: wide, compact: compact,
-                                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects, isSplit: isSplit)
                                     } else {
                                         section(kind, tasks, count: count, order: order, wide: wide, compact: compact,
-                                                hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                                hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects, isSplit: isSplit)
                                     }
                                 }
                             }
@@ -415,7 +626,6 @@ struct WorklistView: View {
                                 orgName: { sa.org.organizationName(for: $0) },
                                 filter: $filter,
                                 project: $project,
-                                projects: projects,
                                 hasActiveFilter: hasActiveFilter,
                                 onReset: { resetFilters() }
                             )
@@ -423,7 +633,7 @@ struct WorklistView: View {
                         if !sections.done.isEmpty {
                             let count = sections.counts[.done] ?? sections.done.count
                             section(.done, sections.done, count: count, order: order, wide: wide, compact: compact,
-                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects, isSplit: isSplit)
                         } else {
                             doneEmptyState(hasActiveFilter: hasActiveFilter && anyClosed)
                         }
@@ -432,12 +642,91 @@ struct WorklistView: View {
             }
             .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: sa.setupError != nil)
             .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: sa.actionError != nil)
-            .padding(.horizontal, 32)
+            .padding(.horizontal, isSplit ? 16 : 32)
             .padding(.vertical, 24)
             .frame(maxWidth: 960, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.downArrow) {
+            let hasRowFocus = focusedRow.map(order.contains) ?? false
+            guard !hasRowFocus, !isTextInputFocused, let first = order.first else { return .ignored }
+            focusedRow = first
+            if isSplit {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    appModel.worklistTaskID = first
+                }
+                DispatchQueue.main.async { focusedRow = first }
+            }
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            let hasRowFocus = focusedRow.map(order.contains) ?? false
+            guard !hasRowFocus, !isTextInputFocused, let last = order.last else { return .ignored }
+            focusedRow = last
+            if isSplit {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    appModel.worklistTaskID = last
+                }
+                DispatchQueue.main.async { focusedRow = last }
+            }
+            return .handled
+        }
+    }
+
+    private var isTextInputFocused: Bool {
+        if searchFieldFocused { return true }
+        if let responder = NSApp?.keyWindow?.firstResponder, responder is NSText {
+            return true
+        }
+        return false
+    }
+
+    private func currentOrderedTaskIDs() -> [Int64] {
+        let sa = appModel.superagent
+        let navFocus = appModel.worklistNavFocus
+        let activeProject = originFilter == .online ? nil : project
+        let activeOnlineOrigin = originFilter == .online ? onlineOrigin : nil
+        let sections = WorklistSections.make(
+            sa.tasks,
+            filter: filter,
+            project: activeProject,
+            search: search,
+            originFilter: originFilter,
+            onlineOrigin: activeOnlineOrigin,
+            doneLimit: navFocus == .done ? nil : 30
+        ).holding(holds)
+        switch navFocus {
+        case .inbox: return sections.needsYou.map(\.id)
+        case .active: return sections.orderedIDs(showDone: showDone)
+        case .done: return sections.done.map(\.id)
+        }
+    }
+
+    static func restoredFocusRow(lastOpenedTaskID: Int64?, in order: [Int64]) -> Int64? {
+        if let last = lastOpenedTaskID, order.contains(last) {
+            return last
+        }
+        return order.first
+    }
+
+    static func quickFinishableTasks(in rows: [TaskView], roles: [Role]) -> [TaskView] {
+        rows.filter { row in
+            guard row.task.isOpen, row.needsYou.first == .review else { return false }
+            if row.task.stageKind != .review && row.ticket(needing: .review) != nil {
+                return false
+            }
+            return FinishPlan.derive(view: row, roles: roles).canQuickFinish
+        }
+    }
+
+    static func rowQuickAssign(
+        for view: TaskView,
+        roles: [Role],
+        inferredScope: String?
+    ) -> (roleName: String, buttonTitle: String, scopeToSet: String?, allocations: [SuperagentEngine.Allocation])? {
+        TaskRow.rowQuickAssign(for: view, roles: roles, inferredScope: inferredScope)
     }
 
     /// 新来的回声 → 按变化前的清单记下那行的分区和位置（任务多半已经变了：通过 → 已完成，领取失败 → 占位行没了）；
@@ -479,8 +768,9 @@ struct WorklistView: View {
     }
 
     private func row(_ tv: TaskView, kind: WorklistSections.Kind, order: [Int64], wide: Bool, compact: Bool,
-                     hasOnlineContext: Bool, multipleLocalProjects: Bool) -> some View {
+                     hasOnlineContext: Bool, multipleLocalProjects: Bool, isSplit: Bool) -> some View {
         TaskRow(view: tv, kind: kind, wide: wide, compact: compact,
+                isSelectedInSplit: isSplit && appModel.worklistTaskID == tv.id,
                 hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects,
                 focused: $focusedRow,
                 open: {
@@ -491,30 +781,54 @@ struct WorklistView: View {
                 assign: { assigning = tv },
                 reassign: { ord in assignFocus = ord; assigning = tv }, finish: { finishing = tv }) { step in
             guard let i = order.firstIndex(of: tv.id), order.indices.contains(i + step) else { return }
-            focusedRow = order[i + step]
+            let next = order[i + step]
+            focusedRow = next
+            if isSplit {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    appModel.worklistTaskID = next
+                }
+                DispatchQueue.main.async { focusedRow = next }
+            }
         }
         .transition(.opacity)
     }
 
     /// `count` = 计数胶囊的数目：按真正的分区算（`WorklistSections.counts`），停住的行只是暂时画在这里。
     private func section(_ kind: WorklistSections.Kind, _ tasks: [TaskView], count: Int, order: [Int64], wide: Bool, compact: Bool,
-                         hasOnlineContext: Bool, multipleLocalProjects: Bool) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                         hasOnlineContext: Bool, multipleLocalProjects: Bool, isSplit: Bool) -> some View {
+        let sa = appModel.superagent
+        let quickFinishableNeedsYou = kind == .needsYou ? Self.quickFinishableTasks(in: tasks, roles: sa.roles) : []
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack(alignment: .center, spacing: Theme.Space.sm) {
-                Text(kind.title).font(Theme.Font.sectionHeader).foregroundStyle(Theme.textPrimary)
-                CountBadge(count: count, attention: kind == .needsYou)
+                HStack(alignment: .center, spacing: Theme.Space.sm) {
+                    Text(kind.title).font(Theme.Font.sectionHeader).foregroundStyle(Theme.textPrimary)
+                    CountBadge(count: count, attention: kind == .needsYou)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(kind.title) \(count) 件")
+                if quickFinishableNeedsYou.count >= 2 {
+                    Spacer(minLength: Theme.Space.sm)
+                    Button("批量完成 (\(quickFinishableNeedsYou.count))") {
+                        for tv in quickFinishableNeedsYou {
+                            _ = sa.approveTask(tv.id)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(quickFinishableNeedsYou.allSatisfy { sa.mergingTasks.contains($0.id) })
+                    .help("一键完成全部无待合并分支且清单已做完的待评审任务")
+                    .accessibilityLabel("批量完成 \(quickFinishableNeedsYou.count) 件任务")
+                }
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(kind.title) \(count) 件")
             ForEach(tasks) {
                 row($0, kind: kind, order: order, wide: wide, compact: compact,
-                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                    hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects, isSplit: isSplit)
             }
         }
     }
 
     private func doneSection(_ tasks: [TaskView], count: Int, order: [Int64], wide: Bool, compact: Bool,
-                             hasOnlineContext: Bool, multipleLocalProjects: Bool) -> some View {
+                             hasOnlineContext: Bool, multipleLocalProjects: Bool, isSplit: Bool) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Button {
                 Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
@@ -541,7 +855,7 @@ struct WorklistView: View {
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     ForEach(tasks) {
                         row($0, kind: .done, order: order, wide: wide, compact: compact,
-                            hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects)
+                            hasOnlineContext: hasOnlineContext, multipleLocalProjects: multipleLocalProjects, isSplit: isSplit)
                     }
                 }
                 .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
@@ -743,6 +1057,7 @@ private struct WorklistHeader<Trailing: View>: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let empty: Bool
+    var compactChrome: Bool = false
     @ViewBuilder let trailing: () -> Trailing
 
     private var headerIcon: String {
@@ -762,6 +1077,7 @@ private struct WorklistHeader<Trailing: View>: View {
         @Bindable var model = appModel
         let sa = appModel.superagent
         let budget = WorklistHeaderText.interruptions(used: sa.interruptionsToday, budget: sa.settings.interruptionBudget)
+        let pulse = WorklistHeaderText.todayPulse(tasks: sa.tasks)
         let kbCount = sa.knowledge.count
         let kbTitle = kbCount > 0 ? "知识库 \(kbCount)" : "知识库"
         HStack(alignment: .center, spacing: 10) {
@@ -819,13 +1135,6 @@ private struct WorklistHeader<Trailing: View>: View {
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                         .fixedSize()
-                    if appModel.worklistTab == .tasks && appModel.worklistNavFocus != .active {
-                        Text("· \(appModel.worklistNavFocus.title)")
-                            .font(Theme.Font.headerMeta)
-                            .foregroundStyle(Theme.textTertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
                 }
 
                 SegmentedChoice(
@@ -837,7 +1146,15 @@ private struct WorklistHeader<Trailing: View>: View {
                 )
                 .accessibilityLabel("切换清单与知识库")
 
-                if sa.org.registered {
+                if appModel.worklistTab == .tasks && sa.loaded && !empty && !compactChrome {
+                    ViewThatFits(in: .horizontal) {
+                        todayPulseStrip(pulse: pulse, compact: false)
+                        todayPulseStrip(pulse: pulse, compact: true)
+                        EmptyView()
+                    }
+                }
+
+                if !compactChrome && sa.org.registered {
                     let orgTitle = sa.org.organizationName(for: sa.org.settings.serverURL)
                     Button {
                         appModel.openWorklistSettings(.org)
@@ -863,7 +1180,7 @@ private struct WorklistHeader<Trailing: View>: View {
                     .accessibilityLabel("线上组织 \(orgTitle)，\(sa.org.online ? "在线" : "离线")")
                 }
 
-                if !empty && budget.over {
+                if !compactChrome && !empty && budget.over {
                     HStack(alignment: .center, spacing: 6) {
                         Text("·").foregroundStyle(Theme.textTertiary).accessibilityHidden(true)
                         Text(budget.text).monospacedDigit()
@@ -878,7 +1195,7 @@ private struct WorklistHeader<Trailing: View>: View {
             Spacer(minLength: 8)
 
             HStack(alignment: .center, spacing: Theme.Space.sm) {
-                if appModel.worklistTab != .router {
+                if !compactChrome && appModel.worklistTab != .router {
                     Button {
                         appModel.openRouter()
                     } label: {
@@ -906,7 +1223,9 @@ private struct WorklistHeader<Trailing: View>: View {
                     .accessibilityLabel("主管终端")
                 }
                 trailing()
-                AppearanceMenuButton()
+                if !compactChrome {
+                    AppearanceMenuButton()
+                }
             }
             .controlSize(.small)
         }
@@ -915,6 +1234,74 @@ private struct WorklistHeader<Trailing: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.canvas)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
+    }
+
+    private func todayPulseStrip(pulse: (needs: Int, working: Int, doneToday: Int), compact: Bool) -> some View {
+        let focus = appModel.worklistNavFocus
+        return HStack(alignment: .center, spacing: 4) {
+            pulseButton(
+                text: compact ? "\(pulse.needs) 需要你" : "\(pulse.needs) 件需要你",
+                tint: pulse.needs > 0 ? Theme.Status.attention : Theme.textTertiary,
+                emphasized: focus == .inbox || pulse.needs > 0,
+                help: "切换到「需要你」视图"
+            ) {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    appModel.selectWorklistFocus(.inbox)
+                }
+            }
+            Text("·")
+                .font(Theme.Font.headerMeta)
+                .foregroundStyle(Theme.textTertiary)
+                .accessibilityHidden(true)
+            pulseButton(
+                text: compact ? "\(pulse.working) 推进中" : "\(pulse.working) 个推进中",
+                tint: focus == .active ? Theme.textPrimary : Theme.textSecondary,
+                emphasized: focus == .active,
+                help: "切换到「全部工作」视图"
+            ) {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    appModel.selectWorklistFocus(.active)
+                }
+            }
+            Text("·")
+                .font(Theme.Font.headerMeta)
+                .foregroundStyle(Theme.textTertiary)
+                .accessibilityHidden(true)
+            pulseButton(
+                text: compact ? "今日 \(pulse.doneToday) 完成" : "今日已完成 \(pulse.doneToday) 件",
+                tint: pulse.doneToday > 0 ? Theme.Status.positive : (focus == .done ? Theme.textPrimary : Theme.textTertiary),
+                emphasized: focus == .done,
+                help: "切换到「已完成」视图"
+            ) {
+                Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+                    appModel.selectWorklistFocus(.done)
+                }
+            }
+        }
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    private func pulseButton(
+        text: String,
+        tint: Color,
+        emphasized: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(Theme.Font.headerMeta.weight(emphasized ? .medium : .regular))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(tint)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .contentShape(RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 4))
+        .help(help)
+        .accessibilityLabel(text)
     }
 }
 
@@ -928,13 +1315,41 @@ enum WorklistHeaderText {
         let over = used > budget
         return ("今天打扰 \(used) / \(budget)" + (over ? " · 超了" : ""), over)
     }
+
+    /// 今日脉搏统计：需要你 / 推进中 / 今日已完成（`status == .done` 且 `updatedAt >= 今日零点`）。
+    static func todayPulse(
+        tasks: [TaskView],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (needs: Int, working: Int, doneToday: Int) {
+        let startOfDay = calendar.startOfDay(for: now).timeIntervalSince1970
+        var needs = 0
+        var working = 0
+        var doneToday = 0
+        for tv in tasks {
+            if !tv.task.isOpen {
+                if tv.task.status == .done, tv.task.updatedAt >= startOfDay {
+                    doneToday += 1
+                }
+                continue
+            }
+            if tv.task.syncState == "claimable" { continue }
+            if !tv.needsYou.isEmpty {
+                needs += 1
+            } else if tv.unassignedCount == 0 {
+                working += 1
+            }
+        }
+        return (needs: needs, working: working, doneToday: doneToday)
+    }
 }
 
 // MARK: - 筛选一行
 
 /// 筛选独立成一行（Pass 2 + 本地/线上分栏），不包卡：
-/// 最左侧「全部 | 本地项目 | 线上项目」分段 + 线上组织 / 本地项目目录菜单 + 右侧「全部 | 今天 | 本周」时间分段。
+/// 项目筛选统一归属左侧栏「项目」分区；仅在侧栏收起且存在项目筛选时展示可清除芯片。
 private struct FilterRow: View {
+    @Environment(AppModel.self) private var appModel
     @Binding var originFilter: WorklistOriginFilter
     let originCounts: (all: Int, local: Int, online: Int)
     let hasOnlineContext: Bool
@@ -944,7 +1359,6 @@ private struct FilterRow: View {
     let orgName: (String) -> String
     @Binding var filter: WorklistFilter
     @Binding var project: String?
-    let projects: [String]
     let hasActiveFilter: Bool
     let onReset: () -> Void
 
@@ -956,8 +1370,12 @@ private struct FilterRow: View {
         ]
     }
 
+    private var showCollapsedProjectChip: Bool {
+        project != nil && appModel.sidebarCollapsed
+    }
+
     private var hasPrimaryFilters: Bool {
-        hasOnlineContext || projects.count > 1 || project != nil
+        hasOnlineContext || showCollapsedProjectChip
     }
 
     var body: some View {
@@ -1006,24 +1424,31 @@ private struct FilterRow: View {
                     .fixedSize()
                     .help(onlineOrigin.map { "只看组织：\(orgName($0))" } ?? "按线上组织筛选")
                 }
-            } else if projects.count > 1 || project != nil {
-                Menu {
-                    Button("全部项目") { project = nil }
-                    if !projects.isEmpty { Divider() }
-                    ForEach(projects, id: \.self) { p in
-                        Button(WorklistSections.projectName(p)) { project = p }
-                    }
+            } else if let activeProject = project, appModel.sidebarCollapsed {
+                Button {
+                    project = nil
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "folder").font(.system(size: 11))
-                        Text(project.map(WorklistSections.projectName) ?? "全部项目")
+                        Image(systemName: "folder")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.textTertiary)
+                        Text(WorklistSections.projectName(activeProject))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
                     }
-                    .font(.caption.weight(project == nil ? .regular : .semibold))
-                    .foregroundStyle(project == nil ? Theme.textTertiary : Theme.textPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help(project.map { "只看 \($0)" } ?? "按项目目录筛选")
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("当前项目筛选：\(activeProject)（点击清除）")
+                .accessibilityLabel("清除项目筛选 \(WorklistSections.projectName(activeProject))")
             }
         }
     }
@@ -1460,10 +1885,74 @@ enum WorklistSidebarText {
 
 // MARK: - 清单行（注意事项 F-05；设计评审 Pass 1 / 3A / Pass 6）
 
-/// 白卡 · Linen 1pt · 最小高 52：第一行 `A-12` + 标题 + 右侧 `StateTag`（与分区同名就不显示；只在需要你时着色）+ 该阶段的动作；
-/// 第二行 该阶段的一句话 + 石灰时间（回声时是回声那句）；第三行（宽 ≥ 900）进度 · 截止 · 来源 + 执行者 chips，否则进 tooltip；
-/// 动作失败的原因是砖红小字贴在最下面。需要你时整行 amber 6% 底；键盘焦点 = 炭黑描边。
+/// 运行中任务行的纯内存脉搏快照（零子进程，仅读 `TerminalActivityMonitor` 内存状态）。
+struct LiveTaskPulse: Equatable {
+    let sessionName: String
+    let isStreaming: Bool
+    let latestLine: String?
+}
+
+/// 运行中任务行的 3 柱炭黑均衡器：仅使用 `Theme.Motion.equalizer`，开启减弱动态时退回静态 `◐`（DESIGN.md §8）。
+private struct TaskRowEqualizer: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appActive = NSApp?.isActive ?? false
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                Text("◐")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.textTertiary)
+            } else {
+                TaskRowEqualizerBars(animated: appActive)
+                    .id(appActive)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appActive = false
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct TaskRowEqualizerBars: View {
+    let animated: Bool
+    @State private var up = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 2) {
+            ForEach(0..<3, id: \.self) { i in
+                Capsule()
+                    .fill(Theme.brand.opacity(0.85))
+                    .frame(width: 2, height: height(i))
+            }
+        }
+        .frame(width: 12, height: 12, alignment: .center)
+        .onAppear {
+            guard animated else { return }
+            Theme.Motion.run(Theme.Motion.equalizer, reduceMotion: false) {
+                up = true
+            }
+        }
+    }
+
+    private func height(_ i: Int) -> CGFloat {
+        guard animated else { return [5, 9, 7][i] }
+        let low: [CGFloat] = [4, 10, 6]
+        let high: [CGFloat] = [10, 5, 11]
+        return up ? high[i] : low[i]
+    }
+}
+
+/// 白卡 · Linen 1pt · 最小高 52：第一行 `A-12` + 标题 + 实时微脉搏 + 右侧 `StateTag`（与分区同名就不显示；只在需要你时着色）+ 该阶段的动作；
+/// 第二行 该阶段的一句话 + 可选最新后台输出行 + 石灰时间（回声时是回声那句）；第三行（宽 ≥ 900）进度 · 截止 · 来源 + 执行者 chips，否则进 tooltip；
+/// 动作失败的原因是砖红小字贴在最下面。需要你时整行 amber 6% 底；键盘焦点或分栏选中 = 炭黑描边。
 struct TaskRow: View {
+    typealias LiveTaskPulse = Mux.LiveTaskPulse
+
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let view: TaskView
@@ -1472,6 +1961,8 @@ struct TaskRow: View {
     var wide = true
     /// 窗口 < 720：行尾动作收进「…」菜单。
     var compact = false
+    /// 宽屏左右分栏时当前正在右侧详情栏展示的行。
+    var isSelectedInSplit = false
     /// 是否存在线上组织上下文（纯单机单项目下隐藏冗余来源徽标）。
     var hasOnlineContext = true
     /// 是否存在多个本地项目目录。
@@ -1487,6 +1978,35 @@ struct TaskRow: View {
     var move: (Int) -> Void = { _ in }
     @State private var isHovered = false
 
+    @MainActor
+    static func liveTaskPulse(for view: TaskView, activity: TerminalActivityMonitor) -> LiveTaskPulse? {
+        liveTaskPulse(
+            for: view,
+            isWorking: { activity.isWorking(name: $0) },
+            line: { activity.line($0) }
+        )
+    }
+
+    static func liveTaskPulse(
+        for view: TaskView,
+        isWorking: (String) -> Bool,
+        line: (String) -> String?
+    ) -> LiveTaskPulse? {
+        guard view.task.isOpen, view.needsYou.isEmpty else { return nil }
+        let runningCandidates: [(ticket: TicketView, session: String)] = view.tickets.compactMap { tv in
+            guard tv.ticket.isOpen, tv.stage == .working(queued: false) else { return nil }
+            let session = tv.ticket.session.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !session.isEmpty else { return nil }
+            return (tv, session)
+        }
+        guard !runningCandidates.isEmpty else { return nil }
+        let chosen = runningCandidates.first(where: { isWorking($0.session) }) ?? runningCandidates[0]
+        let streaming = isWorking(chosen.session)
+        let rawLine = line(chosen.session)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let latestLine = (rawLine?.isEmpty == false) ? rawLine : nil
+        return LiveTaskPulse(sessionName: chosen.session, isStreaming: streaming, latestLine: latestLine)
+    }
+
     var body: some View {
         let sa = appModel.superagent
         let tag = view.stateTag
@@ -1494,6 +2014,7 @@ struct TaskRow: View {
         let line = WorklistRowText.line(view, followUps: sa.followUps)
         let echo = sa.actionEchoes[view.id]
         let error = sa.actionErrors[view.id]
+        let pulse = Self.liveTaskPulse(for: view, activity: appModel.activity)
         let isFocused = focused == view.id
         HStack(alignment: .center, spacing: Theme.Space.lg) {
             VStack(alignment: .leading, spacing: 5) {
@@ -1513,6 +2034,18 @@ struct TaskRow: View {
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if let pulse {
+                        if pulse.isStreaming {
+                            TaskRowEqualizer()
+                                .help("后台正在实时输出（\(pulse.sessionName)）")
+                        } else {
+                            Text("◐")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.textTertiary)
+                                .help("后台运行中（\(pulse.sessionName)）")
+                                .accessibilityHidden(true)
+                        }
+                    }
                     if view.totalCount > 1 {
                         Text("\(view.doneCount)/\(view.totalCount)")
                             .font(.system(size: 11, design: .monospaced))
@@ -1545,6 +2078,14 @@ struct TaskRow: View {
                         Text(echo).font(Theme.Font.rowSubtitle).fontWeight(.medium).foregroundStyle(Theme.textPrimary).lineLimit(1)
                     } else {
                         Text(line.text).font(Theme.Font.rowSubtitle).foregroundStyle(Theme.textSecondary).lineLimit(1).truncationMode(.tail)
+                        if let liveLine = pulse?.latestLine, !liveLine.isEmpty {
+                            Text("· \(liveLine)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Theme.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .help(liveLine)
+                        }
                         if let at = line.at { AgoText(time: at) }
                         if wide, !(view.task.origin ?? "").isEmpty, !view.task.scope.isEmpty {
                             Text("· \(WorklistSections.projectName(view.task.scope))")
@@ -1570,6 +2111,23 @@ struct TaskRow: View {
             }
             .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: error != nil)
             Spacer(minLength: Theme.Space.md)
+            if let pulse, isHovered, appModel.hasLiveLocalTmuxSession(pulse.sessionName) {
+                Button {
+                    appModel.peekTerminal(sessionName: pulse.sessionName)
+                } label: {
+                    Image(systemName: "rectangle.bottomhalf.inset.filled")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("原位窥视后台终端（\(pulse.sessionName)）")
+                .accessibilityLabel("原位窥视后台终端 \(pulse.sessionName)")
+                .transition(.opacity)
+            }
             if tag.text != kind.title { StateTag(text: tag.text, tint: tag.tint) }
             if compact, hasActions {
                 Menu { actions } label: { Image(systemName: "ellipsis.circle") }
@@ -1583,12 +2141,22 @@ struct TaskRow: View {
         .padding(.vertical, 12)
         .frame(minHeight: 52)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(needs ? Theme.Status.attention.opacity(0.06) : Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+        .background(
+            RoundedRectangle(cornerRadius: Theme.Radius.md)
+                .fill(needs ? Theme.Status.attention.opacity(0.06) : Theme.surface)
+                .overlay {
+                    if isSelectedInSplit {
+                        RoundedRectangle(cornerRadius: Theme.Radius.md)
+                            .fill(Theme.brand.opacity(0.05))
+                    }
+                }
+        )
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.md)
-                .stroke(isFocused ? Theme.brand : (isHovered ? Theme.borderStrong : Theme.border), lineWidth: 1)
+                .stroke((isSelectedInSplit || isFocused) ? Theme.brand : (isHovered ? Theme.borderStrong : Theme.border), lineWidth: 1)
         )
         .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: isHovered)
+        .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: isSelectedInSplit)
         .onHover { isHovered = $0 }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -1598,7 +2166,24 @@ struct TaskRow: View {
         .focusable()
         .focused($focused, equals: view.id)
         .focusEffectDisabled()
-        .onKeyPress(.return) { open(); return .handled }
+        .onKeyPress(.return, phases: .down) { press in
+            if press.modifiers.contains(.command) {
+                _ = Self.triggerPrimaryAction(
+                    for: view,
+                    appModel: appModel,
+                    inferredScope: Self.resolveInferredScope(for: view, appModel: appModel),
+                    openAssign: assign,
+                    openFinish: { finish?() },
+                    claimAction: claim
+                )
+                return .handled
+            }
+            if press.modifiers.isEmpty {
+                open()
+                return .handled
+            }
+            return .ignored
+        }
         .onKeyPress(.upArrow) { move(-1); return .handled }
         .onKeyPress(.downArrow) { move(1); return .handled }
         .help(WorklistRowText.tooltip(view))
@@ -1625,15 +2210,30 @@ struct TaskRow: View {
             if !view.needsYou.isEmpty {
                 TaskNeedActions(view: view, assign: assign, reassign: reassign, finish: finish)
             } else if view.unassignedCount > 0 {
+                let sa = appModel.superagent
                 if view.canRetry {
-                    Button { appModel.superagent.retryTask(view.id) } label: {
+                    Button { sa.retryTask(view.id) } label: {
                         Label("重试", systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                     .frame(minHeight: 28)
                     .help("网络断开或任务卡住时一键重试当前执行工单")
                 }
-                Button("谁来做…", action: assign).buttonStyle(.borderedProminent).frame(minHeight: 28)
+                Button("谁来做…", action: assign)
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 28)
+                if let q = Self.rowQuickAssign(
+                    for: view,
+                    roles: sa.roles,
+                    inferredScope: Self.resolveInferredScope(for: view, appModel: appModel)
+                ) {
+                    Button(q.buttonTitle) {
+                        Self.performQuickAssign(q, taskID: view.id, sa: sa)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 28)
+                    .help("\(q.buttonTitle)，直接开一张工单")
+                }
             } else if view.canRetry {
                 Button { appModel.superagent.retryTask(view.id) } label: {
                     Label("重试", systemImage: "arrow.clockwise")
@@ -1649,10 +2249,209 @@ struct TaskRow: View {
     /// 领取：成了就回声一句；被别人领走（409 / 403）占位行已经没了，回声让它在原位留几秒再消失（Pass 2）。
     private func claim() {
         let sa = appModel.superagent
+        guard !sa.org.busy, sa.org.registered else { return }
         Task { @MainActor in
             await sa.org.claim(view.id)
             sa.noteEcho(view.id, sa.org.lastError ?? "已领取 · 等你定谁来做")
         }
+    }
+
+    @MainActor
+    static func resolveInferredScope(for view: TaskView, appModel: AppModel) -> String? {
+        guard view.task.scope.isEmpty else { return nil }
+        let inferred = AppModel.inferProjectDirectory(
+            text: ([view.task.title, view.task.request] + view.items.map(\.text)).joined(separator: "\n"),
+            fallbackDir: appModel.worklistProjectFilter ?? appModel.selectedConnection?.currentPath ?? ""
+        )
+        return inferred.isEmpty ? nil : inferred
+    }
+
+    /// 待分配清单行的一键单角色分配判断（R2-03）：
+    /// 所有未分配且未完成的清单项都建议同一个 Agent 角色，且角色无需项目目录或已有有效目录时，返回直接派单方案。
+    static func rowQuickAssign(
+        for view: TaskView,
+        roles: [Role],
+        inferredScope: String?
+    ) -> (roleName: String, buttonTitle: String, scopeToSet: String?, allocations: [SuperagentEngine.Allocation])? {
+        guard view.task.isOpen, view.task.syncState != "claimable", view.needsYou.isEmpty, view.unassignedCount > 0 else {
+            return nil
+        }
+        let unassignedItems = view.items.filter { $0.assignee == .unassigned && $0.status != .done }
+        guard !unassignedItems.isEmpty else { return nil }
+
+        let suggested = Set(unassignedItems.map { item -> Assignee in
+            let candidate = AssignHeuristic.suggest(item.text)
+            if let name = candidate.role, !roles.contains(where: { $0.name == name }) {
+                return .you
+            }
+            return candidate
+        })
+        guard suggested.count == 1,
+              case .agent(let roleName) = suggested.first,
+              let role = roles.first(where: { $0.name == roleName }) else {
+            return nil
+        }
+
+        let requiresDirectory = !role.standing || role.edits
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        func normalizedProjectDir(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { return nil }
+            if path.hasPrefix("~") {
+                let homeRaw = FileManager.default.homeDirectoryForCurrentUser.path
+                path = homeRaw + String(path.dropFirst())
+            }
+            while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+            guard path != "/" else { return nil }
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard std != "/", std != home else { return nil }
+            return path
+        }
+
+        let explicitDir = normalizedProjectDir(view.task.scope)
+        let fallbackDir = normalizedProjectDir(inferredScope)
+        let effectiveDir = explicitDir ?? fallbackDir
+        if requiresDirectory && effectiveDir == nil {
+            return nil
+        }
+
+        let scopeToSet: String? = explicitDir == nil ? effectiveDir : nil
+        let allocations = unassignedItems.map { SuperagentEngine.Allocation(ord: $0.ord, to: .agent(role: roleName)) }
+        return (roleName: roleName, buttonTitle: "交给\(roleName)", scopeToSet: scopeToSet, allocations: allocations)
+    }
+
+    @MainActor
+    static func performQuickAssign(
+        _ q: (roleName: String, buttonTitle: String, scopeToSet: String?, allocations: [SuperagentEngine.Allocation]),
+        taskID: Int64,
+        sa: SuperagentRuntime
+    ) {
+        if let s = q.scopeToSet {
+            if let e = attempt(sa, { sa.updateTask(taskID, scope: s) }) {
+                sa.actionErrors[taskID] = e
+                return
+            }
+        }
+        if let e = attempt(sa, { sa.assign(taskID, q.allocations) }) {
+            sa.actionErrors[taskID] = e
+            return
+        }
+        sa.actionErrors[taskID] = nil
+    }
+
+    /// 清单行 `⌘↩` 主动作（R2-01）：触发当前行所在阶段的首要动作；供键盘快捷键与单元测试直接调用。
+    @MainActor
+    @discardableResult
+    static func triggerPrimaryAction(
+        for view: TaskView,
+        appModel: AppModel,
+        inferredScope: String? = nil,
+        openAssign: () -> Void = {},
+        openFinish: () -> Void = {},
+        claimAction: (() -> Void)? = nil
+    ) -> Bool {
+        guard view.task.isOpen else { return false }
+        let sa = appModel.superagent
+
+        if view.task.syncState == "claimable" {
+            if let claimAction {
+                claimAction()
+                return true
+            }
+            guard !sa.org.busy, sa.org.registered else { return false }
+            Task { @MainActor in
+                await sa.org.claim(view.id)
+                sa.noteEcho(view.id, sa.org.lastError ?? "已领取 · 等你定谁来做")
+            }
+            return true
+        }
+
+        if let need = view.needsYou.first {
+            switch need {
+            case .answer:
+                guard let t = view.ticket(needing: .answer) else { return false }
+                appModel.ticketFeedback = TicketFeedbackRequest(ticketID: t.id, kind: .answer)
+                return true
+
+            case .review:
+                if view.task.stageKind != .review, let t = view.ticket(needing: .review) {
+                    guard !sa.merging.contains(t.id) else { return false }
+                    sa.approve(t.id)
+                    return true
+                }
+                guard !sa.mergingTasks.contains(view.id) else { return false }
+                if FinishPlan.derive(view: view, roles: sa.roles).canQuickFinish {
+                    _ = sa.approveTask(view.id)
+                } else {
+                    openFinish()
+                }
+                return true
+
+            case .blocked:
+                if !view.syncConflicts.isEmpty {
+                    return false
+                }
+                if let link = view.handbackNeed {
+                    appModel.openWorklist(task: link.toTaskID)
+                    return true
+                }
+                if let t = view.ticket(needing: .blocked) {
+                    appModel.ticketFeedback = TicketFeedbackRequest(ticketID: t.id, kind: .add)
+                    return true
+                }
+                openAssign()
+                return true
+
+            case .stalled:
+                guard let t = view.ticket(needing: .stalled) else { return false }
+                appModel.ticketFeedback = TicketFeedbackRequest(ticketID: t.id, kind: .add)
+                return true
+
+            case .failed, .delivery:
+                guard let t = view.ticket(needing: need) else { return false }
+                sa.retry(t.id)
+                return true
+            }
+        }
+
+        if view.unassignedCount > 0 {
+            let effectiveInferred = inferredScope ?? resolveInferredScope(for: view, appModel: appModel)
+            if let q = rowQuickAssign(for: view, roles: sa.roles, inferredScope: effectiveInferred) {
+                performQuickAssign(q, taskID: view.id, sa: sa)
+            } else {
+                openAssign()
+            }
+            return true
+        }
+
+        return false
+    }
+}
+
+extension FinishPlan {
+    /// 无待合并分支且无未完成清单项（例如助理调研或纯核对清单），可直接一键完成而无需弹确认单。
+    var canQuickFinish: Bool {
+        branches.isEmpty && unfinishedOrds.isEmpty
+    }
+
+    /// 结合角色定义推导结单计划：只读角色（`edits == false`）的工单不会执行 git 合并（对齐 `SuperagentRuntime.approveTask`）。
+    static func derive(view: TaskView, roles: [Role]) -> FinishPlan {
+        let tickets = view.tickets
+            .filter { $0.ticket.reviewOf == nil && ($0.ticket.status == .done || ($0.ticket.isOpen && $0.ticket.reportState == .ready)) }
+            .map { tv -> (ticketID: Int64, branch: String?, title: String) in
+                let isReadOnlyRole = !tv.ticket.role.isEmpty
+                    && roles.contains(where: { $0.name == tv.ticket.role && !$0.edits })
+                let branch = (tv.ticket.branch.isEmpty || isReadOnlyRole) ? nil : tv.ticket.branch
+                return (ticketID: tv.id, branch: branch, title: tv.ticket.title)
+            }
+        return FinishPlan(
+            preview: FinishPreview(
+                tickets: tickets,
+                unfinishedOrds: view.items.filter { $0.status != .done }.map(\.ord)
+            ),
+            target: nil
+        )
     }
 }
 
@@ -1686,8 +2485,7 @@ struct TaskNeedActions: View {
                     .disabled(sa.merging.contains(t.id))
                     .help(t.ticket.branch.isEmpty ? "结单" : "把 \(t.ticket.branch) 合并进主仓库当前分支，然后结单")
             } else {
-                let quickPlan = FinishPlan.derive(view, target: nil)
-                let canQuickFinish = quickPlan.branches.isEmpty && quickPlan.unfinishedOrds.isEmpty
+                let canQuickFinish = FinishPlan.derive(view: view, roles: sa.roles).canQuickFinish
                 plain("打回…") { appModel.taskFeedback = TaskFeedbackRequest(taskID: view.id) }
                     .help("意见送给原工单；没有工单的项会成为新的清单项")
                 if canQuickFinish {
@@ -1818,6 +2616,7 @@ struct NewTaskSheet: View {
     @State private var showRelated = false
     @State private var showMoreOptions = false
     @State private var autoAssign = true
+    @State private var suggestedKnowledge: [KnowledgeEntry] = []
     @State private var error: String?
     /// 试过提交：从这以后校验不过才标砖红。
     @State private var tried = false
@@ -1848,7 +2647,7 @@ struct NewTaskSheet: View {
 
     var body: some View {
         let sa = appModel.superagent
-        let suggestions = sa.suggestKnowledge(title: title, request: request, scope: scope, limit: 3)
+        let suggestions = suggestedKnowledge
             .filter { entry in
                 !relatedIDs.contains(entry.id) && !seedTaskRefs.contains(where: { r in
                     if case .task(let tid) = r { return tid == entry.taskID }
@@ -2060,7 +2859,13 @@ struct NewTaskSheet: View {
                 }
             }
             refreshInferredScope()
+            suggestedKnowledge = sa.suggestKnowledge(title: title, request: request, scope: scope, limit: 3)
             focused = true
+        }
+        .task(id: "\(title)\n\(request)\n\(scope)") {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            suggestedKnowledge = sa.suggestKnowledge(title: title, request: request, scope: scope, limit: 3)
         }
     }
 

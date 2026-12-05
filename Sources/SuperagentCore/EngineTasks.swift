@@ -575,10 +575,10 @@ extension SuperagentEngine {
             guard t.status == .open else { throw SuperagentError("任务 \(t.label) \(t.status.label)，不能重试") }
             let at = now()
             let openTickets = try store.tickets(task: id).filter(\.isOpen)
-            let stuckTickets = try openTickets.filter { tk in
-                switch try view(tk).stage {
-                case .person(.blocked), .person(.failed), .person(.delivery), .person(.stalled), .idle: return true
-                default: return false
+            let stuckTickets = try views(for: openTickets).compactMap { tv -> Ticket? in
+                switch tv.stage {
+                case .person(.blocked), .person(.failed), .person(.delivery), .person(.stalled), .idle: return tv.ticket
+                default: return nil
                 }
             }
             let targets = (stuckTickets.isEmpty ? openTickets : stuckTickets).map(\.id)
@@ -1029,19 +1029,23 @@ extension SuperagentEngine {
     /// 分区（需要你 / 进行中 / 待分配 / 已完成）由界面按 `needsYou` / `unassignedCount` / `task.status` 自己分。
     public func taskViews(endedLimit: Int = 30) throws -> [TaskView] {
         let tasks = try store.tasks(endedLimit: endedLimit)
+        guard !tasks.isEmpty else { return [] }
         let ids = tasks.map(\.id)
         let items = try store.items(taskIDs: ids)
         let tickets = try store.tickets(taskIDs: ids)
+        let allTickets = ids.flatMap { tickets[$0] ?? [] }
+        let ticketViewsByID = Dictionary(try views(for: allTickets).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let conflicts = try store.orgConflicts(taskIDs: ids) // 组织同步（第 3 期）
         let links = try store.handbackLinks()
         let detached = try store.detachedHandbacks()
         let byID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) }) // 打开的任务都在里面：退回产生的 B 开着就查得到
-        var list = try tasks.map {
-            var v = try makeView($0, items: items[$0.id] ?? [], tickets: tickets[$0.id] ?? [], links: links, detached: detached) { b in
+        var list = try tasks.map { task -> TaskView in
+            let taskTicketViews = (tickets[task.id] ?? []).compactMap { ticketViewsByID[$0.id] }
+            var v = try makeView(task, items: items[task.id] ?? [], ticketViews: taskTicketViews, links: links, detached: detached) { b in
                 guard byID[b]?.isOpen == true else { return nil }
                 return (items[b] ?? []).contains { $0.assignee == .unassigned } ? .unassigned : .doing
             }
-            v.syncConflicts = conflicts[$0.id] ?? []
+            v.syncConflicts = conflicts[task.id] ?? []
             return v
         }
         try attachKnowledge(to: &list)
@@ -1062,7 +1066,12 @@ extension SuperagentEngine {
     /// `links` = 全部退回链接，`detached` = 被人改派断开的（按新任务号），`target(b)` = 退回产生的任务 b 的进度（结束了为 nil）。
     func makeView(_ t: WorkTask, items raw: [Item], tickets: [Ticket], links: [HandbackLink], detached: Set<Int64>,
                   target: (Int64) throws -> LinkedItem.State?) throws -> TaskView {
-        let views = try tickets.map(view)
+        try makeView(t, items: raw, ticketViews: try views(for: tickets), links: links, detached: detached, target: target)
+    }
+
+    func makeView(_ t: WorkTask, items raw: [Item], ticketViews views: [TicketView], links: [HandbackLink], detached: Set<Int64>,
+                  target: (Int64) throws -> LinkedItem.State?) throws -> TaskView {
+        let tickets = views.map(\.ticket)
         let handbacks = links.filter { $0.fromTaskID == t.id }
         let linked = try Self.linkedItems(raw, handbacks: handbacks, detached: detached, target: target)
         // 链接项的状态跟随新任务（4C）：读视图里换掉，界面 / CLI / 组织上行看到的都是它。

@@ -88,7 +88,17 @@ extension TFACommand {
             )
             let markdown = envelope.composedRequestMarkdown()
             let engine = try c.engine()
+            let resolvedTarget: ResolvedAttachTarget
             switch attachTarget {
+            case .ticket(let id):
+                resolvedTarget = .ticket(id)
+            case .task(let id):
+                resolvedTarget = .task(id)
+            case .last:
+                let searchScope = resolveAttachSearchScope(explicitScope: explicitScope, c: c)
+                resolvedTarget = try resolveLastAttachTarget(engine: engine, targetScope: searchScope)
+            }
+            switch resolvedTarget {
             case .ticket(let ticketID):
                 try engine.attach(ticketID, text: markdown, by: by)
                 let ticketTitle = try engine.store.ticket(ticketID)?.title ?? ""
@@ -149,10 +159,25 @@ extension TFACommand {
             }
         }
 
+        let effectiveRelated: [KnowledgeRef]
+        if related.isEmpty, !scope.isEmpty {
+            let pinnedViews = (try? engine.knowledgeViews(scope: scope, pinnedOnly: true, limit: 5)) ?? []
+            var autoRefs: [KnowledgeRef] = []
+            for v in pinnedViews.prefix(5) {
+                let ref: KnowledgeRef = v.entry.taskID.map(KnowledgeRef.task) ?? .knowledge(v.entry.id)
+                if !autoRefs.contains(ref) {
+                    autoRefs.append(ref)
+                }
+            }
+            effectiveRelated = autoRefs
+        } else {
+            effectiveRelated = related
+        }
+
         let envelope = InputEnvelope(
             text: bodyText,
             scope: scope,
-            referencedKnowledge: related,
+            referencedKnowledge: effectiveRelated,
             attachments: attachments,
             autoAssign: isAuto || explicitTo != nil,
             mode: .splitTask
@@ -168,7 +193,7 @@ extension TFACommand {
                 items: explicitItems,
                 suggestions: (explicitTo == nil && !isAuto) ? suggestions : [:],
                 priority: priority,
-                related: related,
+                related: effectiveRelated,
                 by: by
             )
         )
@@ -178,8 +203,8 @@ extension TFACommand {
         if !attachments.isEmpty {
             out += "（附带 \(attachments.count) 份材料）"
         }
-        if !related.isEmpty {
-            out += "（已关联经验 \(related.map(\.label).joined(separator: "、"))）"
+        if !effectiveRelated.isEmpty {
+            out += "（已关联经验 \(effectiveRelated.map(\.label).joined(separator: "、"))）"
         }
 
         if let (to, role) = explicitTo {
@@ -217,23 +242,83 @@ extension TFACommand {
     private enum AttachTarget: Equatable {
         case ticket(Int64)
         case task(Int64)
+        case last
+    }
+
+    private enum ResolvedAttachTarget: Equatable {
+        case ticket(Int64)
+        case task(Int64)
     }
 
     private static func parseAttachTarget(_ raw: String, _ command: String) throws -> AttachTarget {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else {
-            throw CLIError.usage("--attach 要写工单号（如 #35 或 35）或任务号（如 A-28）", command: command)
+            throw CLIError.usage("--attach 要写工单号（如 #35 或 35）、任务号（如 A-28）或 last", command: command)
         }
-        if s.lowercased().hasPrefix("a") {
+        let lower = s.lowercased()
+        if lower == "last" || lower == "latest" || lower == "@last" || lower == "@latest" {
+            return .last
+        }
+        if lower.hasPrefix("a") {
             guard let id = WorkTask.parseID(s) else {
                 throw CLIError.usage("--attach 任务号要写成 A-28 或 a28：\(raw)", command: command)
             }
             return .task(id)
         }
         guard let id = parseTicketID(s) else {
-            throw CLIError.usage("--attach 要写工单号（如 #35 或 35）或任务号（如 A-28）：\(raw)", command: command)
+            throw CLIError.usage("--attach 要写工单号（如 #35 或 35）、任务号（如 A-28）或 last：\(raw)", command: command)
         }
         return .ticket(id)
+    }
+
+    private static func resolveAttachSearchScope(explicitScope: String, c: Context) -> String {
+        if !explicitScope.isEmpty { return explicitScope }
+        guard let resolvedCwd = resolve(c.cwd, cwd: "/") else { return "" }
+        let rawHome = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = resolve(rawHome, cwd: "/") ?? URL(fileURLWithPath: rawHome).standardizedFileURL.path
+        if resolvedCwd == "/" || resolvedCwd == home { return "" }
+        let rawTfaHome = SuperagentPaths.home(environment: c.env).path
+        let tfaHome = resolve(rawTfaHome, cwd: "/") ?? URL(fileURLWithPath: rawTfaHome).standardizedFileURL.path
+        let defaultDotTfa = home + "/.tfa"
+        for excluded in [tfaHome, defaultDotTfa] where !excluded.isEmpty {
+            if resolvedCwd == excluded || resolvedCwd.hasPrefix(excluded + "/") {
+                return ""
+            }
+        }
+        return resolvedCwd
+    }
+
+    private static func pathMatchesScope(_ candidatePath: String, scope: String) -> Bool {
+        guard !candidatePath.isEmpty, !scope.isEmpty else { return false }
+        return candidatePath == scope || scope.hasPrefix(candidatePath + "/") || candidatePath.hasPrefix(scope + "/")
+    }
+
+    private static func resolveLastAttachTarget(engine: SuperagentEngine, targetScope: String) throws -> ResolvedAttachTarget {
+        let openTickets = try engine.store.tickets(endedLimit: 0).filter { $0.isOpen && $0.reviewOf == nil }
+        if !targetScope.isEmpty {
+            let scopedTickets = openTickets.filter {
+                pathMatchesScope($0.repo, scope: targetScope) || pathMatchesScope($0.dir, scope: targetScope)
+            }
+            if let best = scopedTickets.max(by: { ($0.updatedAt, $0.id) < ($1.updatedAt, $1.id) }) {
+                return .ticket(best.id)
+            }
+        }
+        if let globalBestTicket = openTickets.max(by: { ($0.updatedAt, $0.id) < ($1.updatedAt, $1.id) }) {
+            return .ticket(globalBestTicket.id)
+        }
+
+        let openTasks = try engine.store.tasks(endedLimit: 0).filter { $0.isOpen && $0.syncState != "claimable" }
+        if !targetScope.isEmpty {
+            let scopedTasks = openTasks.filter { pathMatchesScope($0.scope, scope: targetScope) }
+            if let bestTask = scopedTasks.max(by: { ($0.updatedAt, $0.id) < ($1.updatedAt, $1.id) }) {
+                return .task(bestTask.id)
+            }
+        }
+        if let globalBestTask = openTasks.max(by: { ($0.updatedAt, $0.id) < ($1.updatedAt, $1.id) }) {
+            return .task(globalBestTask.id)
+        }
+
+        throw SuperagentError("当前没有可追投的活跃工单或任务")
     }
 
     private static func parseInputPriority(_ s: String, _ command: String) throws -> TaskPriority {

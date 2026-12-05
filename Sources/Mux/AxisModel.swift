@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import SuperagentCore
 import SwiftUI
+import TmuxKit
 
 /// The bundled `axis-claude` CLI (a small Claude-Code-style agent that talks to axis-model). It ships
 /// next to the app executable — `TFA.app/Contents/MacOS/axis-claude`, or `.build/<config>/` in dev.
@@ -240,24 +241,17 @@ final class AxisModelService {
     // MARK: - plumbing
 
     nonisolated private static func launchctl(_ args: [String]) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        guard let res = TmuxServer.runSubprocess(executable: "/bin/launchctl", arguments: args, environment: nil) else {
+            return false
+        }
+        return res.status == 0
     }
 
     nonisolated private static func run(_ path: String, _ args: [String]) -> String {
-        let p = Process(); let out = Pipe()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return "" }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
+        guard let res = TmuxServer.runSubprocess(executable: path, arguments: args, environment: nil) else {
+            return ""
+        }
+        return String(decoding: res.stdout, as: UTF8.self)
     }
 
     nonisolated private static func getJSON(_ path: String, timeout: TimeInterval) async -> [String: Any]? {

@@ -102,6 +102,61 @@ final class SessionStore {
             [.t(tfaID), .t(name), .t(cwd), .t(command), .i(isAI ? 1 : 0), .d(Date().timeIntervalSince1970)])
     }
 
+    /// 批量完整快照(含 scrollback):包在单个 `BEGIN IMMEDIATE ... COMMIT` 事务中执行,
+    /// 使 20+ 会话快照从 20+ 次 autocommit fsync 合并为 1 次事务写入。
+    func upsertBatch(_ records: [SessionRecord]) {
+        guard !records.isEmpty, db != nil else { return }
+        let sql = """
+            INSERT INTO sessions (tfa_id,name,cwd,command,is_ai,scrollback,updated_at)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(tfa_id) DO UPDATE SET
+              name=excluded.name, cwd=excluded.cwd, command=excluded.command,
+              is_ai=excluded.is_ai, scrollback=excluded.scrollback, updated_at=excluded.updated_at;
+            """
+        inTransaction {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
+            for r in records {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                bind(stmt, [
+                    .t(r.tfaID), .t(r.name), .t(r.cwd), .t(r.command),
+                    .i(r.isAI ? 1 : 0), .t(r.scrollback), .d(Date().timeIntervalSince1970),
+                ])
+                guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+            }
+            return true
+        }
+    }
+
+    /// 批量更新元数据(保留已存的 scrollback):包在单个 `BEGIN IMMEDIATE ... COMMIT` 事务中执行。
+    func upsertMetaBatch(_ items: [(tfaID: String, name: String, cwd: String, command: String, isAI: Bool)]) {
+        guard !items.isEmpty, db != nil else { return }
+        let sql = """
+            INSERT INTO sessions (tfa_id,name,cwd,command,is_ai,scrollback,updated_at)
+            VALUES (?,?,?,?,?,'',?)
+            ON CONFLICT(tfa_id) DO UPDATE SET
+              name=excluded.name, cwd=excluded.cwd, command=excluded.command,
+              is_ai=excluded.is_ai, updated_at=excluded.updated_at;
+            """
+        inTransaction {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
+            for item in items {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                bind(stmt, [
+                    .t(item.tfaID), .t(item.name), .t(item.cwd), .t(item.command),
+                    .i(item.isAI ? 1 : 0), .d(Date().timeIntervalSince1970),
+                ])
+                guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+            }
+            return true
+        }
+    }
+
     /// 用户显式 Kill 一个终端 → 不再恢复它。(detach 不删:detach 是为了下次恢复。)
     func remove(tfaID: String) {
         run("DELETE FROM sessions WHERE tfa_id=?", [.t(tfaID)])
@@ -112,6 +167,15 @@ final class SessionStore {
     private enum Bind { case t(String), i(Int64), d(Double) }
 
     @discardableResult private func exec(_ sql: String) -> Bool { sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK }
+
+    private func inTransaction(_ body: () -> Bool) {
+        guard exec("BEGIN IMMEDIATE") else { return }
+        if body() {
+            if !exec("COMMIT") { exec("ROLLBACK") }
+        } else {
+            exec("ROLLBACK")
+        }
+    }
 
     private func run(_ sql: String, _ binds: [Bind] = []) {
         var stmt: OpaquePointer?

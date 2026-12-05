@@ -370,4 +370,123 @@ public enum InputPipeStore {
         let limited = cleaned.count > 80 ? String(cleaned.suffix(80)) : cleaned
         return limited.isEmpty ? fallback : limited
     }
+
+    /// 安全移除暂存附件：仅当附件的标准化父目录位于 `SuperagentPaths.inboxDir` 内时才删除，绝不删除用户在外部目录的原始文件。
+    public static func removeStagedAttachment(_ attachment: InputAttachment) {
+        removeStagedAttachment(attachment, environment: ProcessInfo.processInfo.environment)
+    }
+
+    public static func removeStagedAttachment(
+        _ attachment: InputAttachment,
+        environment: [String: String]
+    ) {
+        let rawPath = attachment.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { return }
+        let fm = FileManager.default
+        let inboxURL = SuperagentPaths.inboxDir(environment: environment)
+        var inboxIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: inboxURL.path, isDirectory: &inboxIsDir), inboxIsDir.boolValue else { return }
+
+        let inboxRoot = canonicalPath(inboxURL)
+        guard !inboxRoot.isEmpty, inboxRoot != "/" else { return }
+
+        let fileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let parentCanonical = canonicalPath(fileURL.deletingLastPathComponent())
+        guard parentCanonical == inboxRoot || parentCanonical.hasPrefix(inboxRoot + "/") else { return }
+        guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular else { return }
+        try? fm.removeItem(at: fileURL)
+    }
+
+    /// 清理 `~/.tfa/inbox` 中超龄且未被引用的暂存文件，以及 `~/.tfa/pipes/ticket-<id>` 中非活跃且超龄的工单信箱目录。
+    @discardableResult
+    public static func pruneStaleFiles(
+        activeTicketIDs: Set<Int64>,
+        referencedPaths: Set<String> = [],
+        maxAge: TimeInterval = 7 * 86400,
+        now: Date = Date(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        let fm = FileManager.default
+        var normalizedRefs = Set<String>()
+        for raw in referencedPaths where !raw.isEmpty {
+            let u = URL(fileURLWithPath: raw)
+            normalizedRefs.insert(u.standardizedFileURL.path)
+            normalizedRefs.insert(canonicalPath(u))
+        }
+
+        func isReferenced(_ url: URL) -> Bool {
+            normalizedRefs.contains(url.standardizedFileURL.path) || normalizedRefs.contains(canonicalPath(url))
+        }
+
+        func modificationDate(of url: URL) -> Date? {
+            if let v = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+                return v
+            }
+            return (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        }
+
+        var removed = 0
+
+        let inboxDir = SuperagentPaths.inboxDir(environment: environment)
+        if let entries = try? fm.contentsOfDirectory(
+            at: inboxDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in entries {
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard !isDir, !isReferenced(entry) else { continue }
+                guard let mtime = modificationDate(of: entry), now.timeIntervalSince(mtime) > maxAge else { continue }
+                if (try? fm.removeItem(at: entry)) != nil {
+                    removed += 1
+                }
+            }
+        }
+
+        let pipesDir = SuperagentPaths.pipesDir(environment: environment)
+        if let pipeDirs = try? fm.contentsOfDirectory(
+            at: pipesDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let prefix = "ticket-"
+            for dirURL in pipeDirs {
+                let name = dirURL.lastPathComponent
+                guard name.hasPrefix(prefix), let ticketID = Int64(name.dropFirst(prefix.count)) else { continue }
+                guard !activeTicketIDs.contains(ticketID) else { continue }
+                let isDir = (try? dirURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard isDir else { continue }
+
+                var newest = modificationDate(of: dirURL)
+                var hasReferencedChild = isReferenced(dirURL)
+                if let children = try? fm.contentsOfDirectory(
+                    at: dirURL,
+                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    options: []
+                ) {
+                    for child in children {
+                        if isReferenced(child) { hasReferencedChild = true }
+                        if let childMtime = modificationDate(of: child) {
+                            if let cur = newest {
+                                if childMtime > cur { newest = childMtime }
+                            } else {
+                                newest = childMtime
+                            }
+                        }
+                    }
+                }
+                guard !hasReferencedChild, let latestMtime = newest, now.timeIntervalSince(latestMtime) > maxAge else { continue }
+                if (try? fm.removeItem(at: dirURL)) != nil {
+                    removed += 1
+                }
+            }
+        }
+
+        return removed
+    }
+
+    private static func canonicalPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL.path
+    }
 }

@@ -7,11 +7,12 @@ import {
   GitBranch,
   Pin,
   Plus,
+  Send,
   Sparkles,
   Terminal,
   Trash2,
 } from 'lucide-react';
-import { api, formatRelativeTime } from './api';
+import { api, formatRelativeTime, retryTicket, type DirectReplyDTO } from './api';
 import { DiffPanel } from './DiffPanel';
 import { ExplorationGraph } from './graph/ExplorationGraph';
 import { MarkdownContent } from './MarkdownContent';
@@ -67,6 +68,9 @@ export function TaskDetail({
   const [showDiff, setShowDiff] = useState(false);
   const [diffTicketId, setDiffTicketId] = useState<number | null>(null);
   const [showLinkPicker, setShowLinkPicker] = useState(false);
+  const [followUpText, setFollowUpText] = useState('');
+  const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [followUpReply, setFollowUpReply] = useState<DirectReplyDTO | null>(null);
   const [highlightedOrd, setHighlightedOrd] = useState<number | null>(null);
   const [highlightedReportId, setHighlightedReportId] = useState<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
@@ -98,6 +102,8 @@ export function TaskDetail({
     setDiffTicketId(null);
     setShowReject(false);
     setReplyTicketId(null);
+    setFollowUpText('');
+    setFollowUpReply(null);
     void loadAll();
   }, [taskId, loadAll]);
 
@@ -280,6 +286,9 @@ export function TaskDetail({
   const taskKb = detail?.task_knowledge ?? null;
   const events = detail?.events ?? [];
   const primaryNeed = task.needs_you[0] ?? null;
+  const primaryNeedTicket = primaryNeed?.ticket_id
+    ? task.tickets.find((tk) => tk.id === primaryNeed.ticket_id) ?? null
+    : null;
   const pct = task.total_count > 0 ? Math.round((task.done_count * 100) / task.total_count) : 0;
   const isOpen = task.status === 'open';
   const relatedIds = new Set(task.related_knowledge_ids || []);
@@ -391,7 +400,9 @@ export function TaskDetail({
       {/* 需要你横幅 */}
       {isOpen && primaryNeed ? (
         <section
-          className={`wb-needs-banner${primaryNeed.kind === 'failed' ? ' is-error' : ''}`}
+          className={`wb-needs-banner${
+            primaryNeed.kind === 'failed' || primaryNeed.kind === 'delivery' ? ' is-error' : ''
+          }`}
         >
           <div className="wb-needs-main">
             <strong>{primaryNeed.label}</strong>
@@ -485,25 +496,132 @@ export function TaskDetail({
                 </button>
               </>
             ) : primaryNeed.kind === 'failed' ? (
-              <button
-                type="button"
-                className="wb-btn primary small"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await api.retryTask(task.id);
-                    onNotify('已重试任务');
-                    await refreshBoth();
-                  } catch (err) {
-                    onNotify(err instanceof Error ? err.message : '重试失败', true);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                重试
-              </button>
+              <>
+                {primaryNeedTicket?.session ? (
+                  <button
+                    type="button"
+                    className="wb-btn small"
+                    onClick={() => onOpenTerminal(`ticket:${primaryNeedTicket.id}`)}
+                  >
+                    看终端
+                  </button>
+                ) : null}
+                {primaryNeed.ticket_id ? (
+                  <button
+                    type="button"
+                    className="wb-btn small"
+                    onClick={() => setReplyTicketId(primaryNeed.ticket_id ?? null)}
+                  >
+                    补充…
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="wb-btn primary small"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      if (primaryNeed.ticket_id) {
+                        await retryTicket(primaryNeed.ticket_id);
+                      } else {
+                        await api.retryTask(task.id);
+                      }
+                      onNotify('已重试任务');
+                      await refreshBoth();
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : '重试失败', true);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  重试
+                </button>
+              </>
+            ) : primaryNeed.kind === 'delivery' || primaryNeed.kind === 'stalled' ? (
+              <>
+                {primaryNeedTicket?.session ? (
+                  <button
+                    type="button"
+                    className="wb-btn small"
+                    onClick={() => onOpenTerminal(`ticket:${primaryNeedTicket.id}`)}
+                  >
+                    看终端
+                  </button>
+                ) : null}
+                {primaryNeed.kind === 'delivery' ? (
+                  <>
+                    {primaryNeed.ticket_id ? (
+                      <button
+                        type="button"
+                        className="wb-btn small"
+                        onClick={() => setReplyTicketId(primaryNeed.ticket_id ?? null)}
+                      >
+                        补充…
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="wb-btn primary small"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          if (primaryNeed.ticket_id) {
+                            await retryTicket(primaryNeed.ticket_id);
+                          } else {
+                            await api.retryTask(task.id);
+                          }
+                          onNotify('已重新派发工单');
+                          await refreshBoth();
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : '重试失败', true);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      重试
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="wb-btn small"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          if (primaryNeed.ticket_id) {
+                            await retryTicket(primaryNeed.ticket_id);
+                          } else {
+                            await api.retryTask(task.id);
+                          }
+                          onNotify('已重新唤醒工单');
+                          await refreshBoth();
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : '重试失败', true);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      重试
+                    </button>
+                    {primaryNeed.ticket_id ? (
+                      <button
+                        type="button"
+                        className="wb-btn primary small"
+                        onClick={() => setReplyTicketId(primaryNeed.ticket_id ?? null)}
+                      >
+                        补充…
+                      </button>
+                    ) : null}
+                  </>
+                )}
+              </>
             ) : null}
           </div>
 
@@ -615,6 +733,71 @@ export function TaskDetail({
                 </button>
               </div>
             </form>
+          ) : null}
+        </section>
+      ) : null}
+
+      {/* 快捷追问条：在不返回列表的情况下围绕当前打开任务向主管补充说明或追问 */}
+      {isOpen ? (
+        <section className="wb-card" aria-label="向主管补充或追问本任务">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const trimmed = followUpText.trim();
+              if (!trimmed || sendingFollowUp) return;
+              setSendingFollowUp(true);
+              try {
+                const res = await api.sendToRouter(trimmed, {
+                  scope: task.scope || undefined,
+                  referenced_tasks: [task.id],
+                });
+                setFollowUpText('');
+                if (res.direct_reply) {
+                  setFollowUpReply(res.direct_reply);
+                }
+                onNotify(res.message || `已围绕 ${task.label} 提交给主管`);
+                await refreshBoth();
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : '发送失败，请重试', true);
+              } finally {
+                setSendingFollowUp(false);
+              }
+            }}
+          >
+            <div className="wb-eyebrow">向主管补充 / 追问本任务</div>
+            <div className="wb-say-input-row">
+              <input
+                value={followUpText}
+                onChange={(e) => setFollowUpText(e.target.value)}
+                disabled={sendingFollowUp}
+                placeholder={`围绕 ${task.label} 向主管补充上下文、追问进展或追加安排…`}
+              />
+              <button
+                type="submit"
+                className="wb-btn primary small"
+                disabled={sendingFollowUp || !followUpText.trim()}
+              >
+                <Send size={13} /> {sendingFollowUp ? '发送中…' : '发送'}
+              </button>
+            </div>
+          </form>
+          {followUpReply ? (
+            <div className="wb-direct-reply-body" style={{ marginTop: 10 }}>
+              <div className="wb-card-head" style={{ marginBottom: 6 }}>
+                <span className="wb-direct-reply-badge">
+                  <Sparkles size={12} /> 主管回复
+                </span>
+                <span className="wb-spacer" />
+                <button
+                  type="button"
+                  className="wb-btn quiet small"
+                  onClick={() => setFollowUpReply(null)}
+                >
+                  收起
+                </button>
+              </div>
+              <MarkdownContent text={followUpReply.answer_markdown} compact />
+            </div>
           ) : null}
         </section>
       ) : null}

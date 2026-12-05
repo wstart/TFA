@@ -78,7 +78,7 @@ enum DirectInputRouter {
             if let claudeExe = ClaudeCLIBackend.locate() {
                 return ClaudeCLIBackend(model: settings.modelName, executable: claudeExe, timeout: fastTimeout)
             }
-            if let key = ModelAPIKeyStore.load()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            if let key = ModelAPIKeyStore.cachedLoad()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
                 return AnthropicAPIBackend(model: settings.modelName, apiKey: key, timeout: fastTimeout, maxTokens: 2048)
             }
             return AxisModelBackend(model: settings.modelName, timeout: fastTimeout, maxTokens: 2048)
@@ -98,7 +98,7 @@ enum DirectInputRouter {
                     return ClaudeCLIBackend(model: settings.modelName, executable: exe, timeout: globalTimeout)
                 }
             case .api:
-                if let key = ModelAPIKeyStore.load()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                if let key = ModelAPIKeyStore.cachedLoad()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
                     return AnthropicAPIBackend(model: settings.modelName, apiKey: key, timeout: globalTimeout, maxTokens: 2048)
                 }
             case .axisModel:
@@ -111,7 +111,7 @@ enum DirectInputRouter {
             if let claudeExe = ClaudeCLIBackend.locate() {
                 return ClaudeCLIBackend(model: settings.modelName, executable: claudeExe, timeout: globalTimeout)
             }
-            if let key = ModelAPIKeyStore.load()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            if let key = ModelAPIKeyStore.cachedLoad()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
                 return AnthropicAPIBackend(model: settings.modelName, apiKey: key, timeout: globalTimeout, maxTokens: 2048)
             }
             switch settings.modelBackend {
@@ -120,7 +120,7 @@ enum DirectInputRouter {
             case .agy:
                 return AgyCLIBackend(model: settings.modelName, timeout: globalTimeout)
             case .api:
-                return AnthropicAPIBackend(model: settings.modelName, apiKey: ModelAPIKeyStore.load(), timeout: globalTimeout, maxTokens: 2048)
+                return AnthropicAPIBackend(model: settings.modelName, apiKey: ModelAPIKeyStore.cachedLoad(), timeout: globalTimeout, maxTokens: 2048)
             case .axisModel:
                 return AxisModelBackend(model: settings.modelName, timeout: globalTimeout, maxTokens: 2048)
             }
@@ -178,6 +178,153 @@ enum DirectInputRouter {
 
         let body = cursor.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":：,，、-—")))
         return (id, !body.isEmpty)
+    }
+
+    /// 识别以 `#A-<正整数>`、`A-<正整数>:` / `A-<正整数>：` 或 `任务 A-<正整数>:` / `任务 #A-<正整数>` 开头的显式任务直投指令。
+    /// 裸 `A-<id> 空格...`（如 `"A-1 现在进展到哪一步了？"`）不视为直投前缀，避免劫持常规进度查询。
+    static func parseExplicitTaskPrefix(_ raw: String) -> (taskID: Int64, remainder: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var cursor = trimmed[...]
+        if cursor.hasPrefix("任务") {
+            cursor = cursor.dropFirst(2)
+            while let first = cursor.first, first == " " || first == "\t" {
+                cursor.removeFirst()
+            }
+        }
+
+        var hadHash = false
+        if cursor.first == "#" {
+            hadHash = true
+            cursor.removeFirst()
+        }
+
+        guard let prefixA = cursor.first, prefixA == "A" || prefixA == "a" else { return nil }
+        cursor.removeFirst()
+        guard cursor.first == "-" else { return nil }
+        cursor.removeFirst()
+
+        var digits = ""
+        while let ch = cursor.first, ch.isASCII, let val = ch.wholeNumberValue {
+            digits.append(String(val))
+            cursor.removeFirst()
+            if digits.count > 12 { return nil }
+        }
+        guard !digits.isEmpty, let id = Int64(digits), id > 0 else { return nil }
+
+        if hadHash {
+            if let next = cursor.first {
+                let allowedSeparators: Set<Character> = [
+                    " ", "\t", "\n", "\r", ":", "：", ",", "，", "、", ".", "。", ";", "；", "-", "—", "｜", "|",
+                ]
+                guard allowedSeparators.contains(next) else { return nil }
+            }
+        } else {
+            while let first = cursor.first, first == " " || first == "\t" {
+                cursor.removeFirst()
+            }
+            guard let sep = cursor.first, sep == ":" || sep == "：" else { return nil }
+        }
+
+        // 仅剥离首行紧随编号的单个分隔符，保留多行正文中 `- 列表项` 等原始 Markdown 结构
+        while let first = cursor.first, first == " " || first == "\t" {
+            cursor.removeFirst()
+        }
+        if let sep = cursor.first {
+            let inlineSeparators: Set<Character> = [":", "：", ",", "，", "、", "—", "｜", "|"]
+            if inlineSeparators.contains(sep) {
+                cursor.removeFirst()
+            } else if sep == "-" {
+                let afterDash = cursor.dropFirst().first
+                if afterDash == nil || afterDash == " " || afterDash == "\t" {
+                    cursor.removeFirst()
+                }
+            }
+        }
+
+        let remainder = String(cursor).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (id, remainder)
+    }
+
+    /// 判断显式任务前缀后的剩余文本是否为单纯提问（无修改/补充指令），用于决定是否仍走模型速答。
+    static func isStandaloneQuestion(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("```") || trimmed.contains("\n") { return false }
+        guard trimmed.count <= 120 else { return false }
+
+        if trimmed.hasSuffix("?") || trimmed.hasSuffix("？") {
+            return true
+        }
+
+        let imperativeMarkers = [
+            "补充", "改成", "改为", "修改", "修复", "加上", "增加", "新增", "删除", "移除", "去掉",
+            "换成", "替换", "调整", "更新", "保留", "兼容", "重跑", "重试", "合并", "提交", "回滚",
+            "请把", "帮我把", "顺便把", "按方案", "用方案",
+        ]
+        let hasImperative = imperativeMarkers.contains { trimmed.contains($0) }
+        guard !hasImperative else { return false }
+
+        let strippedPunct = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "。！!~～. "))
+        guard strippedPunct.count <= 80 else { return false }
+        if let last = strippedPunct.last, ["吗", "呢", "么"].contains(last) {
+            return true
+        }
+
+        let questionKeywords = [
+            "为什么", "为何", "怎么回事", "什么原因", "什么情况", "啥情况",
+            "到哪了", "进展", "进度", "状态", "卡在哪", "好了没", "做完了没", "还要多久", "还需要多久",
+        ]
+        return questionKeywords.contains { strippedPunct.contains($0) }
+    }
+
+    /// 在任务与打开工单视图中解析可直投的活跃非评审工单（必须处于 `isOpen` 状态；优先返回等待用户回答 `.person(.answer)` 的工单）。
+    static func resolveAttachTargetTicket(
+        ticketID: Int64? = nil,
+        taskID: Int64?,
+        tasks: [TaskView],
+        openTickets: [TicketView] = []
+    ) -> TicketView? {
+        if let tid = ticketID {
+            if let openMatch = openTickets.first(where: { $0.id == tid && $0.ticket.isOpen && $0.ticket.status != .stopped && $0.ticket.reviewOf == nil }) {
+                return openMatch
+            }
+            for tv in tasks {
+                if let match = tv.tickets.first(where: { $0.id == tid && $0.ticket.isOpen && $0.ticket.status != .stopped && $0.ticket.reviewOf == nil }) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        guard let targetTaskID = taskID else { return nil }
+        var seen = Set<Int64>()
+        var candidates: [TicketView] = []
+        if let tv = tasks.first(where: { $0.id == targetTaskID }) {
+            for tk in tv.tickets where tk.ticket.reviewOf == nil && tk.ticket.isOpen && tk.ticket.status != .stopped {
+                if seen.insert(tk.id).inserted {
+                    candidates.append(tk)
+                }
+            }
+        }
+        for tk in openTickets where tk.ticket.taskID == targetTaskID && tk.ticket.reviewOf == nil && tk.ticket.isOpen && tk.ticket.status != .stopped {
+            if seen.insert(tk.id).inserted {
+                candidates.append(tk)
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let recencyOrder: (TicketView, TicketView) -> Bool = { lhs, rhs in
+            let lTime = lhs.ticket.reportAt ?? lhs.ticket.turnAt ?? lhs.ticket.updatedAt
+            let rTime = rhs.ticket.reportAt ?? rhs.ticket.turnAt ?? rhs.ticket.updatedAt
+            if lTime != rTime { return lTime < rTime }
+            return lhs.id < rhs.id
+        }
+        if let waitingAnswer = candidates.filter({ $0.stage == .person(.answer) }).max(by: recencyOrder) {
+            return waitingAnswer
+        }
+        return candidates.max(by: recencyOrder)
     }
 
     // MARK: - 上下文快照与 Prompt 组装
@@ -240,9 +387,101 @@ enum DirectInputRouter {
         knownProjects: [(name: String, path: String)],
         tasks: [TaskView],
         standaloneTickets: [TicketView],
-        knowledgeLines: [String]
+        knowledgeLines: [String],
+        previousReply: DirectSupervisorReply? = nil,
+        now: Double = Date().timeIntervalSince1970
     ) -> (system: String, user: String) {
         var snapshotParts: [String] = []
+
+        // 0a. 当前聚焦关联任务（高优先级上下文置顶）
+        if !envelope.referencedTasks.isEmpty {
+            var seenFocused = Set<Int64>()
+            let focusedTasks: [TaskView] = envelope.referencedTasks.compactMap { tid in
+                guard seenFocused.insert(tid).inserted else { return nil }
+                return tasks.first(where: { $0.id == tid })
+            }
+            if !focusedTasks.isEmpty {
+                var focusedLines: [String] = []
+                for tv in focusedTasks {
+                    let stageText = tv.task.isOpen ? tv.task.stage : tv.task.status.label
+                    let scopeText = tv.task.scope.isEmpty ? "（未指定）" : tv.task.scope
+                    var blockLines: [String] = [
+                        "- A-\(tv.id)「\(clip(tv.task.title, 64))」[\(stageText)]",
+                        "  范围目录：\(scopeText)",
+                    ]
+                    if !tv.items.isEmpty {
+                        let itemStates = tv.items.prefix(8).map {
+                            "\($0.ord).\($0.text)（\($0.status.label)·\($0.assignee.label)）"
+                        }.joined(separator: "；")
+                        blockLines.append("  清单各项状态：\(clip(itemStates, 280))")
+                    } else {
+                        blockLines.append("  清单各项状态：（暂无清单项）")
+                    }
+
+                    let openWorkerTickets = tv.tickets.filter { $0.ticket.reviewOf == nil && $0.ticket.isOpen && $0.ticket.status != .stopped }
+                    if !openWorkerTickets.isEmpty {
+                        let openDescs = openWorkerTickets.map { tk -> String in
+                            if let ask = nonEmpty(tk.ticket.attention) {
+                                return "#\(tk.id)（\(tk.ticket.role)·\(tk.stage.label)，待答问题：\(clip(ask, 160))）"
+                            }
+                            let rawNote = nonEmpty(tk.ticket.reportSummary) ?? nonEmpty(tk.ticket.ack)
+                            let summary = rawNote.map { "：\(clip($0, 140))" } ?? ""
+                            return "#\(tk.id)（\(tk.ticket.role)·\(tk.stage.label)\(summary)）"
+                        }
+                        blockLines.append("  当前打开工单：" + openDescs.joined(separator: "；"))
+                    } else {
+                        blockLines.append("  当前打开工单：无活跃工单")
+                    }
+
+                    let scopeInheritDesc = tv.task.scope.isEmpty ? "继承其 scope" : "继承其 scope（`\(tv.task.scope)`）"
+                    if let primaryOpen = resolveAttachTargetTicket(ticketID: nil, taskID: tv.id, tasks: [tv]) {
+                        blockLines.append(
+                            "  分流指引：若用户是在回答该任务问题、补充材料或催促进度且该任务有活跃工单，优先输出 @@ROUTE:ATTACH {\"ticket_id\": \(primaryOpen.id)}；若是给该任务新增工作或重拆方案，\(scopeInheritDesc)！"
+                        )
+                    } else {
+                        blockLines.append(
+                            "  分流指引：若用户是在回答该任务问题、补充材料或催促进度且该任务有活跃工单，优先输出 @@ROUTE:ATTACH {\"ticket_id\": <tid>}；当前该任务无活跃打开工单，若是给该任务新增工作或重拆方案，\(scopeInheritDesc)！"
+                        )
+                    }
+                    focusedLines.append(blockLines.joined(separator: "\n"))
+                }
+                snapshotParts.append("【当前聚焦关联任务】\n" + focusedLines.joined(separator: "\n"))
+            }
+        }
+
+        // 0b. 上一轮主管速答多轮承接上下文（30 分钟内有效）
+        if let prev = previousReply,
+           !prev.answerMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           now - prev.createdAt <= 1800 {
+            let clampedQuestion = clampContextText(prev.question, limit: 240)
+            let clampedAnswer = clampContextText(prev.answerMarkdown, limit: 600)
+            var prevLines: [String] = [
+                "- 上一问：\(clampedQuestion.isEmpty ? "（无）" : clampedQuestion)",
+                "- 上一答摘要：\(clampedAnswer)",
+            ]
+            let cleanSugTitle = prev.suggestedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanSugItems = prev.suggestedItems
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !cleanSugTitle.isEmpty || !cleanSugItems.isEmpty {
+                let itemsJoined = cleanSugItems.enumerated().map { "\($0.offset + 1).\($0.element)" }.joined(separator: "；")
+                if !cleanSugTitle.isEmpty && !itemsJoined.isEmpty {
+                    prevLines.append("- 建议项：\(clip(cleanSugTitle, 80))（\(clip(itemsJoined, 240))）")
+                } else if !cleanSugTitle.isEmpty {
+                    prevLines.append("- 建议项：\(clip(cleanSugTitle, 80))")
+                } else {
+                    prevLines.append("- 建议项：\(clip(itemsJoined, 240))")
+                }
+            }
+            let cleanPrevScope = prev.scope.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanPrevScope.isEmpty {
+                prevLines.append("- 上一轮关联目录：\(cleanPrevScope)")
+            }
+            snapshotParts.append(
+                "【上一轮主管速答上下文（若用户本轮是顺着上轮回答继续追问、补充细节或说「按第 N 种方案直接做」，请直接承接上下文回答或拆解任务）】\n"
+                    + prevLines.joined(separator: "\n")
+            )
+        }
 
         // 1. 现有角色
         let roleLines = roles.prefix(8).map { r in
@@ -309,8 +548,9 @@ enum DirectInputRouter {
         }
 
         var snapshotText = snapshotParts.joined(separator: "\n\n")
-        if snapshotText.count > 2400 {
-            snapshotText = String(snapshotText.prefix(2400)) + "\n…（快照已截断）"
+        let snapshotLimit = (previousReply != nil || !envelope.referencedTasks.isEmpty) ? 3600 : 2400
+        if snapshotText.count > snapshotLimit {
+            snapshotText = String(snapshotText.prefix(snapshotLimit)) + "\n…（快照已截断）"
         }
 
         let fullRequest = envelope.composedRequestMarkdown()
@@ -1125,6 +1365,57 @@ enum DirectInputRouter {
         return singleLine.count > limit ? String(singleLine.prefix(limit)) + "…" : singleLine
     }
 
+    static func clampContextText(_ raw: String, limit: Int) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.count > limit ? String(normalized.prefix(limit)) + "…" : normalized
+    }
+
+    static func projectDisplayName(
+        forScope scope: String,
+        knownProjects: [(name: String, path: String)]
+    ) -> String? {
+        let trimmed = scope.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let standardized = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
+        if let matched = knownProjects.first(where: {
+            let kpPath = URL(fileURLWithPath: ($0.path as NSString).expandingTildeInPath).standardizedFileURL.path
+            return kpPath == standardized
+        }) {
+            let cleanName = matched.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanName.isEmpty { return cleanName }
+        }
+        let last = URL(fileURLWithPath: standardized).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (last.isEmpty || last == "/") ? nil : last
+    }
+
+    static func formatConfidentAutoDispatchMessage(
+        createdIDs: [Int64],
+        dispatchedIDs: [Int64],
+        confidence: Double,
+        roles: [String],
+        projects: [String]
+    ) -> String {
+        let pct = Int((confidence * 100).rounded())
+        var detailParts: [String] = ["把握 \(pct)%"]
+        if !roles.isEmpty {
+            detailParts.append("交给" + roles.joined(separator: "、"))
+        }
+        if !projects.isEmpty {
+            detailParts.append(projects.map { "@\($0)" }.joined(separator: "、"))
+        }
+        let detailText = detailParts.joined(separator: " · ")
+        if dispatchedIDs.count == createdIDs.count {
+            let idLabels = createdIDs.map { "A-\($0)" }.joined(separator: "、")
+            return "主管已敲定推进人（\(detailText)）并直接执行：\(idLabels)"
+        } else {
+            let startedLabels = dispatchedIDs.map { "A-\($0)" }.joined(separator: "、")
+            return "主管已直接启动 \(startedLabels)（\(detailText)），其余留待确认"
+        }
+    }
+
     private static func nonEmpty(_ raw: String?) -> String? {
         guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
         return t
@@ -1386,11 +1677,32 @@ extension SuperagentRuntime {
             return outcome
         }
 
+        // 快径 2b：显式 `#A-<任务号>` / `A-<任务号>:` 零延迟直投（名下存在活跃打开工单，且非独立提问或工单正等待用户回答）
+        if envelope.mode != .quickAnswer,
+           envelope.mode != .splitTask,
+           let parsedTask = DirectInputRouter.parseExplicitTaskPrefix(trimmedText),
+           !parsedTask.remainder.isEmpty || !envelope.attachments.isEmpty,
+           let targetTicket = resolveOpenTaskTargetTicket(parsedTask.taskID),
+           targetTicket.stage == .person(.answer) || !DirectInputRouter.isStandaloneQuestion(parsedTask.remainder) {
+            var strippedEnvelope = envelope
+            strippedEnvelope.text = parsedTask.remainder
+            if !strippedEnvelope.referencedTasks.contains(parsedTask.taskID) {
+                strippedEnvelope.referencedTasks.append(parsedTask.taskID)
+            }
+            let outcome = attachEnvelopeToTicket(targetTicket.id, envelope: strippedEnvelope)
+            sendingToRouter = false
+            return outcome
+        }
+
         // 无头大模型实时流式分流
         let firstLine = trimmedText
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty } ?? (envelope.attachments.first?.name ?? "新输入")
+
+        let replyID = UUID().uuidString
+        let replyCreatedAt = clock()
+        let previousDirectReply = self.lastDirectReply
 
         let kbLines = DirectInputRouter.formatKnowledgeCandidates(
             suggestKnowledge(title: firstLine, request: trimmedText, scope: envelope.scope, limit: 4)
@@ -1402,11 +1714,11 @@ extension SuperagentRuntime {
             knownProjects: knownProjects,
             tasks: tasks,
             standaloneTickets: standaloneTickets,
-            knowledgeLines: kbLines
+            knowledgeLines: kbLines,
+            previousReply: previousDirectReply,
+            now: replyCreatedAt
         )
 
-        let replyID = UUID().uuidString
-        let replyCreatedAt = clock()
         let composedQuestion = envelope.composedRequestMarkdown()
         let questionForCard = composedQuestion.isEmpty ? envelope.text : composedQuestion
         let initialScope = DirectInputRouter.normalizeScope(
@@ -1416,7 +1728,6 @@ extension SuperagentRuntime {
             tasks: tasks,
             attachments: envelope.attachments
         )
-        let previousDirectReply = self.lastDirectReply
 
         if envelope.mode == .quickAnswer {
             self.lastDirectReply = DirectSupervisorReply(
@@ -1678,6 +1989,29 @@ extension SuperagentRuntime {
     }
 
     @MainActor
+    private func resolveOpenTaskTargetTicket(_ taskID: Int64) -> TicketView? {
+        if let resolved = DirectInputRouter.resolveAttachTargetTicket(
+            ticketID: nil,
+            taskID: taskID,
+            tasks: tasks,
+            openTickets: openTickets
+        ) {
+            return resolved
+        }
+        guard let engine,
+              let rawTickets = try? engine.store.tickets(task: taskID),
+              let liveViews = try? engine.views(for: rawTickets) else {
+            return nil
+        }
+        return DirectInputRouter.resolveAttachTargetTicket(
+            ticketID: nil,
+            taskID: taskID,
+            tasks: [],
+            openTickets: liveViews
+        )
+    }
+
+    @MainActor
     private func resolveAttachTargetTicket(ticketID: Int64?, taskID: Int64?, referencedTasks: [Int64]) -> Int64? {
         guard let engine else { return nil }
         if let tid = ticketID,
@@ -1719,12 +2053,26 @@ extension SuperagentRuntime {
         var assignedAny = false
         var confidentTriggeredAny = false
         var maxDispatchedConfidence: Double = 0
+        var confidentDispatchedRoles: [String] = []
+        var confidentDispatchedProjects: [String] = []
         var missingDirectory = false
 
+        let fallbackFocusedScope: String = {
+            guard envelope.scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  envelope.referencedTasks.count == 1,
+                  let focused = task(envelope.referencedTasks[0]) else {
+                return ""
+            }
+            return focused.task.scope
+        }()
+
         for spec in specs {
+            let effectiveCandidateScope = spec.scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? fallbackFocusedScope
+                : spec.scope
             let normalizedScope = DirectInputRouter.normalizeScope(
                 preferred: envelope.scope,
-                candidate: spec.scope,
+                candidate: effectiveCandidateScope,
                 knownProjects: knownProjects,
                 tasks: tasks,
                 attachments: envelope.attachments
@@ -1784,6 +2132,17 @@ extension SuperagentRuntime {
                         if confidentAutoDispatch && !envelope.autoAssign {
                             confidentTriggeredAny = true
                             maxDispatchedConfidence = max(maxDispatchedConfidence, spec.confidence)
+                            for alloc in allocations {
+                                if let roleName = alloc.to.role, !confidentDispatchedRoles.contains(roleName) {
+                                    confidentDispatchedRoles.append(roleName)
+                                }
+                            }
+                            if let projName = DirectInputRouter.projectDisplayName(
+                                forScope: normalizedScope,
+                                knownProjects: knownProjects
+                            ), !confidentDispatchedProjects.contains(projName) {
+                                confidentDispatchedProjects.append(projName)
+                            }
                         }
                     } else {
                         missingDirectory = true
@@ -1810,17 +2169,15 @@ extension SuperagentRuntime {
                 setRouterBusyState(false, line: msg)
                 return InputPipelineOutcome(ok: true, kind: .tasksCreated(createdIDs, autoAssigned: assignedAny), message: msg)
             } else if confidentTriggeredAny && !envelope.autoAssign {
-                let pct = Int((maxDispatchedConfidence * 100).rounded())
-                if dispatchedIDs.count == createdIDs.count {
-                    let msg = "主管已敲定推进人（把握 \(pct)%）并直接执行：\(idLabels)"
-                    setRouterBusyState(false, line: msg)
-                    return InputPipelineOutcome(ok: true, kind: .tasksCreated(createdIDs, autoAssigned: true), message: msg)
-                } else {
-                    let startedLabels = dispatchedIDs.map { "A-\($0)" }.joined(separator: "、")
-                    let msg = "主管已直接启动 \(startedLabels)（把握 \(pct)%），其余留待确认"
-                    setRouterBusyState(false, line: msg)
-                    return InputPipelineOutcome(ok: true, kind: .tasksCreated(createdIDs, autoAssigned: true), message: msg)
-                }
+                let msg = DirectInputRouter.formatConfidentAutoDispatchMessage(
+                    createdIDs: createdIDs,
+                    dispatchedIDs: dispatchedIDs,
+                    confidence: maxDispatchedConfidence,
+                    roles: confidentDispatchedRoles,
+                    projects: confidentDispatchedProjects
+                )
+                setRouterBusyState(false, line: msg)
+                return InputPipelineOutcome(ok: true, kind: .tasksCreated(createdIDs, autoAssigned: true), message: msg)
             }
             let msg = "已拆解并自动派单：\(idLabels)"
             setRouterBusyState(false, line: msg)

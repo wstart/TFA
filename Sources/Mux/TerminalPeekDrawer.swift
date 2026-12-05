@@ -58,6 +58,10 @@ struct TerminalPeekDrawer: View {
         return appModel.superagent.ticket(forSession: sessionName)
     }
 
+    private var peekableSessions: [(sessionName: String, label: String)] {
+        Self.buildPeekableSessions(appModel: appModel, currentSession: sessionName)
+    }
+
     private var hasModalSheet: Bool {
         appModel.inspectingTicket != nil
             || appModel.ticketFeedback != nil
@@ -97,6 +101,10 @@ struct TerminalPeekDrawer: View {
         .onChange(of: sessionName) { _, _ in
             ensurePeekSessionAttachedIfNeeded()
         }
+        .task(id: sessionName) {
+            _ = await appModel.refreshLiveLocalSessions()
+            ensurePeekSessionAttachedIfNeeded()
+        }
     }
 
     // MARK: - 顶部紧凑纸面标题栏（34pt）
@@ -104,6 +112,7 @@ struct TerminalPeekDrawer: View {
     private var headerBar: some View {
         let conn = resolvedConnection
         let tv = ticketView
+        let sessions = peekableSessions
 
         return HStack(alignment: .center, spacing: Theme.Space.sm) {
             Circle()
@@ -112,11 +121,46 @@ struct TerminalPeekDrawer: View {
                 .help(statusHelp(conn: conn))
                 .accessibilityLabel(statusHelp(conn: conn))
 
-            Text(sessionName)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-                .help("会话：\(sessionName)")
+            if sessions.count > 1 {
+                Menu {
+                    ForEach(sessions, id: \.sessionName) { item in
+                        Button {
+                            switchPeekSession(to: item.sessionName)
+                        } label: {
+                            if item.sessionName == sessionName {
+                                Label(item.label, systemImage: "checkmark")
+                            } else {
+                                Text(item.label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(sessionName)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 22)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Theme.border, lineWidth: 1))
+                }
+                .menuStyle(.button)
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
+                .menuIndicator(.hidden)
+                .help("切换原位窥视终端（共 \(sessions.count) 个会话）")
+                .accessibilityLabel("切换窥视终端，当前 \(sessionName)")
+            } else {
+                Text(sessionName)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .help("会话：\(sessionName)")
+            }
 
             if let tv {
                 let tk = tv.ticket
@@ -172,28 +216,54 @@ struct TerminalPeekDrawer: View {
             HStack(alignment: .center, spacing: Theme.Space.xs) {
                 if let tv, tv.ticket.isOpen {
                     let tk = tv.ticket
-                    if tv.stage == .person(.answer) {
-                        Button("回答…") {
-                            appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tk.id, kind: .answer)
+                    let sa = appModel.superagent
+                    if tv.stage == .person(.review) {
+                        Button("重试") {
+                            sa.retry(tk.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("重新让工单 #\(tk.id) 检查并运行一轮")
+
+                        Button("打回…") {
+                            appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tk.id, kind: .reject)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("打回工单 #\(tk.id) 并附修改意见")
+
+                        let isMerging = sa.merging.contains(tk.id)
+                        Button(isMerging ? "合并中…" : "通过") {
+                            sa.approve(tk.id)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .help("回答工单 #\(tk.id) 的问题")
-                    }
+                        .disabled(isMerging)
+                        .help(tk.branch.isEmpty ? "结单" : "把 \(tk.branch) 合并进主仓库当前分支，然后结单")
+                    } else {
+                        if tv.stage == .person(.answer) {
+                            Button("回答…") {
+                                appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tk.id, kind: .answer)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .help("回答工单 #\(tk.id) 的问题")
+                        }
 
-                    Button("补充…") {
-                        appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tk.id, kind: .add)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("向工单 #\(tk.id) 发送补充说明")
+                        Button("补充…") {
+                            appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tk.id, kind: .add)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("向工单 #\(tk.id) 发送补充说明")
 
-                    Button("重试") {
-                        appModel.superagent.retry(tk.id)
+                        Button("重试") {
+                            sa.retry(tk.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("重新驱动工单 #\(tk.id) 执行")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("重新驱动工单 #\(tk.id) 执行")
                 }
 
                 Button {
@@ -313,6 +383,99 @@ struct TerminalPeekDrawer: View {
     }
 
     // MARK: - 连接与状态辅助
+
+    /// 汇总可在抽屉内快速切换的本地在线终端会话（纯内存 O(1) 判活，零子进程调用）。
+    @MainActor
+    static func buildPeekableSessions(
+        appModel: AppModel,
+        currentSession: String
+    ) -> [(sessionName: String, label: String)] {
+        let current = currentSession.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sa = appModel.superagent
+        let hideRouter = appModel.isEmbeddedRouterVisible
+
+        func sessionLabel(for name: String) -> String {
+            if let tv = sa.openTickets.first(where: { $0.ticket.session == name && $0.stage.needsPerson != nil })
+                ?? sa.openTickets.first(where: { $0.ticket.session == name }) {
+                let rawTitle = tv.ticket.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shortTitle = rawTitle.count > 18 ? String(rawTitle.prefix(18)) + "…" : rawTitle
+                if shortTitle.isEmpty {
+                    return "\(name) · 工单 #\(tv.id)（\(tv.stage.label)）"
+                }
+                return "\(name) · 工单 #\(tv.id) \(shortTitle)（\(tv.stage.label)）"
+            }
+            if sa.agentSessions.contains(name) {
+                return "角色 · \(name)"
+            }
+            if name == sa.routerSession || AppModel.isRouterSessionName(name) {
+                return name == "主管" ? "主管终端" : "主管终端 · \(name)"
+            }
+            if let conn = appModel.localConnection(named: name) {
+                let title = conn.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (!title.isEmpty && title != name) ? "\(title)（\(name)）" : name
+            }
+            return appModel.hasLiveLocalTmuxSession(name) ? name : "\(name)（已结束）"
+        }
+
+        var seen = Set<String>()
+        var result: [(sessionName: String, label: String)] = []
+
+        func appendIfLive(_ rawName: String) {
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !seen.contains(name) else { return }
+            if hideRouter && (name == sa.routerSession || AppModel.isRouterSessionName(name)) {
+                return
+            }
+            guard appModel.hasLiveLocalTmuxSession(name) else { return }
+            seen.insert(name)
+            result.append((sessionName: name, label: sessionLabel(for: name)))
+        }
+
+        for tv in sa.openTickets where tv.stage.needsPerson != nil {
+            appendIfLive(tv.ticket.session)
+        }
+        for tv in sa.openTickets where tv.stage.needsPerson == nil {
+            appendIfLive(tv.ticket.session)
+        }
+        for roleSession in sa.agentSessions.sorted() {
+            appendIfLive(roleSession)
+        }
+        if !hideRouter, let router = sa.routerSession {
+            appendIfLive(router)
+        }
+        for conn in appModel.connections where conn.host == nil && !conn.isEnded {
+            appendIfLive(conn.controller.connection.sessionName)
+        }
+
+        if !current.isEmpty,
+           !seen.contains(current),
+           !(hideRouter && (current == sa.routerSession || AppModel.isRouterSessionName(current))) {
+            seen.insert(current)
+            result.insert((sessionName: current, label: sessionLabel(for: current)), at: 0)
+        }
+
+        return result
+    }
+
+    private func switchPeekSession(to target: String) {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != sessionName else { return }
+        if appModel.worklistSelected {
+            appModel.peekTerminal(sessionName: trimmed)
+        } else {
+            let isSupervisor = AppModel.isRouterSessionName(trimmed)
+            if appModel.localConnection(named: trimmed) == nil {
+                appModel.adoptSuperagentSession(trimmed, isRouter: isSupervisor)
+            }
+            appModel.peekingSessionName = trimmed
+            if let conn = appModel.localConnection(named: trimmed) {
+                for c in appModel.connections {
+                    if c.id == conn.id { c.markViewed() } else { c.resignViewing() }
+                }
+                appModel.ensureConnected(conn.id)
+            }
+        }
+    }
 
     private func ensurePeekSessionAttachedIfNeeded() {
         guard isActivelyPeeking, hasLiveSession else { return }
