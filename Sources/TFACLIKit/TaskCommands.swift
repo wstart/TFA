@@ -167,12 +167,40 @@ extension TFACommand {
 
     private static func taskApprove(_ args: ArraySlice<String>, _ c: Context) throws -> Outcome {
         let cmd = "task approve"
-        let a = try parse(args, cmd)
+        let a = try parse(args, cmd, flags: ["no-merge"])
         let id = try taskID(onePositional(a, cmd, "任务号"), cmd)
         try c.requirePerson(cmd)
         let engine = try c.engine()
         let task = try requireTask(engine, id)
-        try engine.approveTask(id, by: "你")
+        guard task.status == .open else { throw SuperagentError("任务 \(task.label) \(task.status.label)，不能通过") }
+        guard task.stageKind == .review, !task.stages.isEmpty else {
+            throw SuperagentError("任务 \(task.label) 现在是「\(task.stage)」，清单做完进「待评审」后才能通过")
+        }
+
+        var mergedSummary: String?
+        if !a.flags.contains("no-merge") {
+            let roles = Dictionary(uniqueKeysWithValues: (try engine.store.roles()).map { ($0.name, $0) })
+            let candidates = try engine.store.tickets(task: id).filter {
+                ($0.status == .done || ($0.isOpen && $0.reportState == .ready))
+                    && !$0.branch.isEmpty
+                    && $0.reviewOf == nil
+                    && (roles[$0.role]?.edits ?? ($0.role == Role.developer))
+            }
+            var notes: [String] = []
+            for ticket in candidates {
+                if let note = try mergeTicketBranchIfApplicable(ticket) {
+                    notes.append("#\(ticket.id) \(note)")
+                }
+            }
+            if !notes.isEmpty {
+                mergedSummary = notes.joined(separator: "；")
+            }
+        }
+
+        try engine.approveTask(id, by: "你", merged: mergedSummary)
+        if let mergedSummary {
+            return Outcome(out: "已通过 \(task.label)「\(task.title)」：\(mergedSummary)，任务完成。\n", changed: true)
+        }
         return Outcome(out: "已通过 \(task.label)「\(task.title)」：任务完成。\n", changed: true)
     }
 
@@ -287,5 +315,143 @@ extension TFACommand {
         let ids = tickets.map { "#\($0.id)" }.joined(separator: "、")
         let target = role?.standing == true ? "交给常驻「\(role!.name)」，它空闲时送达" : "执行终端即将启动"
         return "工单 \(ids)，\(target)"
+    }
+
+    // MARK: - 工单分支安全合并（与 GUI SuperagentDriver.mergeBranch 语义对齐）
+
+    private static func mergeTicketBranchIfApplicable(_ ticket: Ticket) throws -> String? {
+        guard !ticket.repo.isEmpty, FileManager.default.fileExists(atPath: ticket.repo) else { return nil }
+        func trimmed(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        let top = runGit(["-C", ticket.repo, "rev-parse", "--show-toplevel"])
+        guard top.status == 0 else { return nil }
+        let toplevel = trimmed(top.out)
+        guard !toplevel.isEmpty else { return nil }
+
+        func g(_ args: [String]) -> (status: Int32, out: String, err: String) {
+            runGit(["-C", toplevel] + args)
+        }
+
+        let branch = ticket.branch
+        let hasBranch = g(["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).status == 0
+            || g(["rev-parse", "--verify", "--quiet", branch]).status == 0
+        guard hasBranch else { return nil }
+
+        let resolvedRepo = resolve(toplevel, cwd: "/") ?? URL(fileURLWithPath: toplevel).standardizedFileURL.path
+        if !ticket.dir.isEmpty, FileManager.default.fileExists(atPath: ticket.dir) {
+            let resolvedDir = resolve(ticket.dir, cwd: "/") ?? URL(fileURLWithPath: ticket.dir).standardizedFileURL.path
+            if resolvedDir != resolvedRepo {
+                let statusRes = runGit(["-C", ticket.dir, "status", "--porcelain"])
+                let dirty = statusRes.out
+                    .split(whereSeparator: \.isNewline)
+                    .map { line -> String in
+                        line.count > 3 ? String(line.dropFirst(3)) : String(line).trimmingCharacters(in: .whitespaces)
+                    }
+                    .filter { !$0.isEmpty }
+                if !dirty.isEmpty {
+                    let preview = dirty.prefix(3).joined(separator: "、")
+                    let more = dirty.count > 3 ? " 等 \(dirty.count) 个文件" : ""
+                    throw SuperagentError(
+                        "工单 #\(ticket.id) 工作目录还有没提交的改动（\(preview)\(more)），没有合并。"
+                            + "打回让执行者提交后再通过，或加 --no-merge 跳过合并。"
+                    )
+                }
+            }
+        }
+
+        let head = g(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        guard head.status == 0 else {
+            throw SuperagentError("主仓库 \(toplevel) 处于分离 HEAD，不知道合并到哪个分支，没有合并。")
+        }
+        let target = trimmed(head.out)
+
+        if g(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).status == 0 {
+            throw SuperagentError("主仓库 \(toplevel) 有一个没完成的合并，没有合并 \(branch)。")
+        }
+
+        switch g(["merge-base", "--is-ancestor", branch, "HEAD"]).status {
+        case 0:
+            return "\(branch) 没有新提交，不用合并"
+        case 1:
+            break
+        default:
+            throw SuperagentError("找不到分支 \(branch)，没有合并。")
+        }
+
+        let preview = g(["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", branch])
+        if preview.status == 1 {
+            let files = preview.out.split(whereSeparator: \.isNewline).dropFirst().map(String.init)
+            let list = files.isEmpty ? branch : files.prefix(3).joined(separator: "、")
+            throw SuperagentError(
+                "\(branch) 合并到 \(target) 会冲突（\(list)），没有合并。打回让执行者先合并 \(target) 解决冲突。"
+            )
+        }
+
+        var identityArgs: [String] = []
+        if trimmed(g(["config", "user.name"]).out).isEmpty {
+            identityArgs += ["-c", "user.name=TFA"]
+        }
+        if trimmed(g(["config", "user.email"]).out).isEmpty {
+            identityArgs += ["-c", "user.email=tfa@localhost"]
+        }
+
+        let message = "Merge \(branch) (#\(ticket.id) \(ticket.title))"
+        let merge = runGit(["-C", toplevel] + identityArgs + ["merge", "--no-ff", "--no-edit", "-m", message, branch])
+        guard merge.status == 0 else {
+            if g(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).status == 0 {
+                _ = g(["merge", "--abort"])
+            }
+            let detail = trimmed(merge.err.isEmpty ? merge.out : merge.err)
+            throw SuperagentError("合并 \(branch) 到 \(target) 失败：\(detail)")
+        }
+
+        let sha = trimmed(g(["rev-parse", "--short", "HEAD"]).out)
+        return "已把 \(branch) 合并到 \(target)（\(sha)）"
+    }
+
+    private static func runGit(_ args: [String]) -> (status: Int32, out: String, err: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "GIT_DIR")
+        env.removeValue(forKey: "GIT_WORK_TREE")
+        env.removeValue(forKey: "GIT_INDEX_FILE")
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        process.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+        } catch {
+            return (127, "", "\(error)")
+        }
+
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.wait()
+        process.waitUntilExit()
+
+        return (
+            process.terminationStatus,
+            String(decoding: outData, as: UTF8.self),
+            String(decoding: errData, as: UTF8.self)
+        )
     }
 }

@@ -94,6 +94,11 @@ public final class SuperagentStore {
         try db.exec("""
             CREATE INDEX IF NOT EXISTS ticket_task ON ticket(task_id);
             CREATE INDEX IF NOT EXISTS event_task ON event(task_id, id);
+            CREATE INDEX IF NOT EXISTS idx_trigger_status_created ON trigger(status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_trigger_source_created ON trigger(source, created_at);
+            CREATE INDEX IF NOT EXISTS idx_trigger_strength ON trigger(strength);
+            CREATE INDEX IF NOT EXISTS idx_ticket_status_updated ON ticket(status, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_relay_undelivered ON relay(id) WHERE delivered_at IS NULL;
             """)
         // 第 4 期：清单项开始做的时间（「今天」视图把你名下拖了 2 天的项提到前面）。
         try addColumn("item", "started_at", "REAL")
@@ -224,8 +229,13 @@ public final class SuperagentStore {
 
     /// `IN (?,?,…)` 的占位符；一次最多 500 个（SQLite 变量上限之内）。
     static func marks(_ n: Int) -> String { Array(repeating: "?", count: n).joined(separator: ",") }
-    static func chunks(_ ids: [Int64]) -> [[Int64]] {
-        stride(from: 0, to: ids.count, by: 500).map { Array(ids[$0..<min($0 + 500, ids.count)]) }
+    static func chunks(_ ids: [Int64], size: Int = 500) -> [[Int64]] {
+        guard !ids.isEmpty else { return [] }
+        return stride(from: 0, to: ids.count, by: size).map { Array(ids[$0..<min($0 + size, ids.count)]) }
+    }
+    static func chunks(_ keys: [String], size: Int = 400) -> [[String]] {
+        guard !keys.isEmpty else { return [] }
+        return stride(from: 0, to: keys.count, by: size).map { Array(keys[$0..<min($0 + size, keys.count)]) }
     }
 
     public func ticket(_ id: Int64) throws -> Ticket? {
@@ -235,6 +245,7 @@ public final class SuperagentStore {
     /// 打开的工单在前（新的在前），然后是最近结束的 `endedLimit` 个。
     public func tickets(endedLimit: Int = 30) throws -> [Ticket] {
         let open = try db.query("SELECT \(Self.ticketColumns) FROM ticket WHERE status='open' ORDER BY id DESC").map(Self.ticket)
+        guard endedLimit > 0 else { return open }
         let ended = try db.query("SELECT \(Self.ticketColumns) FROM ticket WHERE status!='open' ORDER BY updated_at DESC LIMIT ?",
                                  [.int(Int64(endedLimit))]).map(Self.ticket)
         return open + ended
@@ -279,6 +290,25 @@ public final class SuperagentStore {
                      [.int(ticketID)]).first.map(Self.assignment)
     }
 
+    /// 批量读取一批工单各自最新的一条 Assignment（消除列表渲染 N+1 查询）。
+    public func latestAssignments(ticketIDs: [Int64]) throws -> [Int64: Assignment] {
+        guard !ticketIDs.isEmpty else { return [:] }
+        let unique = Array(Set(ticketIDs))
+        var out: [Int64: Assignment] = [:]
+        out.reserveCapacity(unique.count)
+        for chunk in Self.chunks(unique, size: 400) {
+            let rows = try db.query("""
+                SELECT id,ticket_id,state,reason,created_at,started_at,ended_at
+                FROM assignment
+                WHERE id IN (SELECT MAX(id) FROM assignment WHERE ticket_id IN (\(Self.marks(chunk.count))) GROUP BY ticket_id)
+                """, chunk.map(SQLValue.int))
+            for a in rows.map(Self.assignment) {
+                out[a.ticketID] = a
+            }
+        }
+        return out
+    }
+
     public func assignments(_ ticketID: Int64) throws -> [Assignment] {
         try db.query("SELECT id,ticket_id,state,reason,created_at,started_at,ended_at FROM assignment WHERE ticket_id=? ORDER BY id",
                      [.int(ticketID)]).map(Self.assignment)
@@ -317,6 +347,25 @@ public final class SuperagentStore {
     public func undelivered(_ ticketID: Int64) throws -> [TicketInput] {
         try db.query("SELECT id,ticket_id,kind,text,created_at,delivered_at FROM input WHERE ticket_id=? AND delivered_at IS NULL ORDER BY id",
                      [.int(ticketID)]).map(Self.input)
+    }
+
+    /// 批量统计一批工单各自尚未送达的输入条数（消除列表渲染 N+1 查询）。
+    public func undeliveredCounts(ticketIDs: [Int64]) throws -> [Int64: Int] {
+        guard !ticketIDs.isEmpty else { return [:] }
+        let unique = Array(Set(ticketIDs))
+        var out: [Int64: Int] = [:]
+        for chunk in Self.chunks(unique, size: 400) {
+            let rows = try db.query("""
+                SELECT ticket_id, COUNT(*)
+                FROM input
+                WHERE delivered_at IS NULL AND ticket_id IN (\(Self.marks(chunk.count)))
+                GROUP BY ticket_id
+                """, chunk.map(SQLValue.int))
+            for r in rows {
+                out[r.int(0)] = Int(r.int(1))
+            }
+        }
+        return out
     }
 
     func insertInput(ticketID: Int64, kind: InputKind, text: String, at: Double) throws -> Int64 {
@@ -723,6 +772,18 @@ public final class SuperagentStore {
         try db.query("SELECT value FROM kv WHERE key=?", [.text(key)]).first?.text(0)
     }
 
+    public func kvs(_ keys: [String]) throws -> [String: String] {
+        guard !keys.isEmpty else { return [:] }
+        var out: [String: String] = [:]
+        out.reserveCapacity(keys.count)
+        for chunk in Self.chunks(keys, size: 400) {
+            let rows = try db.query("SELECT key, value FROM kv WHERE key IN (\(Self.marks(chunk.count)))",
+                                    chunk.map(SQLValue.text))
+            for r in rows { out[r.text(0)] = r.text(1) }
+        }
+        return out
+    }
+
     func kvInt(_ key: String) throws -> Int? { try kv(key).flatMap { Int($0) } }
 
     func setKV(_ key: String, _ value: String?) throws {
@@ -761,18 +822,25 @@ public final class SuperagentStore {
     }
 
     public func settings() throws -> Settings {
+        let map = try kvs([
+            "settings.slots", "settings.worktree", "settings.acceptance",
+            "settings.idleSeconds", "settings.interruptionBudget",
+            "settings.watchdogEnabled", "settings.watchdogIntervalMinutes",
+            "settings.modelBackend", "settings.modelName",
+            "settings.codingAgent", "settings.knowledgeSyncDir"
+        ])
         var s = Settings()
-        if let v = try kvInt("settings.slots") { s.slots = max(1, min(8, v)) }
-        if let v = try kv("settings.worktree") { s.worktree = v == "1" }
-        if let v = try kv("settings.acceptance") { s.acceptance = v == "1" }
-        if let v = try kv("settings.idleSeconds").flatMap(Double.init) { s.idleSeconds = max(20, v) }
-        if let v = try kvInt("settings.interruptionBudget") { s.interruptionBudget = max(1, min(99, v)) }
-        if let v = try kv("settings.watchdogEnabled") { s.watchdogEnabled = v == "1" }
-        if let v = try kvInt("settings.watchdogIntervalMinutes") { s.watchdogIntervalMinutes = max(1, min(120, v)) }
-        if let v = try kv("settings.modelBackend").flatMap(ModelBackendKind.init) { s.modelBackend = v }
-        if let v = try kv("settings.modelName")?.trimmingCharacters(in: .whitespaces), !v.isEmpty { s.modelName = v }
-        if let v = try kv("settings.codingAgent").flatMap(CodingAgentKind.init) { s.codingAgent = v }
-        if let v = try kv("settings.knowledgeSyncDir")?.trimmingCharacters(in: .whitespaces) { s.knowledgeSyncDir = v }
+        if let v = map["settings.slots"].flatMap(Int.init) { s.slots = max(1, min(8, v)) }
+        if let v = map["settings.worktree"] { s.worktree = v == "1" }
+        if let v = map["settings.acceptance"] { s.acceptance = v == "1" }
+        if let v = map["settings.idleSeconds"].flatMap(Double.init) { s.idleSeconds = max(20, v) }
+        if let v = map["settings.interruptionBudget"].flatMap(Int.init) { s.interruptionBudget = max(1, min(99, v)) }
+        if let v = map["settings.watchdogEnabled"] { s.watchdogEnabled = v == "1" }
+        if let v = map["settings.watchdogIntervalMinutes"].flatMap(Int.init) { s.watchdogIntervalMinutes = max(1, min(120, v)) }
+        if let v = map["settings.modelBackend"].flatMap(ModelBackendKind.init) { s.modelBackend = v }
+        if let v = map["settings.modelName"]?.trimmingCharacters(in: .whitespaces), !v.isEmpty { s.modelName = v }
+        if let v = map["settings.codingAgent"].flatMap(CodingAgentKind.init) { s.codingAgent = v }
+        if let v = map["settings.knowledgeSyncDir"]?.trimmingCharacters(in: .whitespaces) { s.knowledgeSyncDir = v }
         return s
     }
 
@@ -834,14 +902,23 @@ public final class SuperagentStore {
 
     /// Policy 版本 = 启用的规则 + 接单模式的哈希（前 12 位）。每个 Mandate 记下它依据的版本。
     public func policyVersion() throws -> String {
-        Self.policyVersion(rules: try rules(), mode: try acceptMode())
+        let map = try kvs(["policy.rules", "policy.mode"])
+        let rules: [Rule] = map["policy.rules"]
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONDecoder().decode([Rule].self, from: $0) } ?? []
+        let mode = map["policy.mode"].flatMap(AcceptMode.init) ?? .observe
+        return Self.computePolicyVersion(rules: rules, mode: mode)
     }
 
-    static func policyVersion(rules: [Rule], mode: AcceptMode) -> String {
+    public static func computePolicyVersion(rules: [Rule], mode: AcceptMode) -> String {
         var canon = "mode=\(mode.rawValue)\n"
         for r in rules where r.enabled { canon += "\(r.id)\u{1f}\(r.name)\u{1f}\(r.instruction)\n" }
         let digest = SHA256.hash(data: Data(canon.utf8))
         return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func policyVersion(rules: [Rule], mode: AcceptMode) -> String {
+        computePolicyVersion(rules: rules, mode: mode)
     }
 
     /// 规则的历史版本（最新在前）。
@@ -1001,14 +1078,18 @@ public final class SuperagentStore {
     }
 
     public func orgSettings() throws -> OrgSettings {
+        let map = try kvs([
+            "org.serverURL", "org.email", "org.nodeID", "org.lastSync",
+            "org.taskCursor", "org.eventCursor", "org.workspace"
+        ])
         var s = OrgSettings()
-        s.serverURL = try kv("org.serverURL") ?? ""
-        s.email = try kv("org.email") ?? ""
-        s.nodeID = try kv("org.nodeID")
-        s.lastSync = try kv("org.lastSync").flatMap(Double.init)
-        s.taskCursor = try kv("org.taskCursor")
-        s.eventCursor = try kv("org.eventCursor")
-        s.workspace = try kv("org.workspace") ?? ""
+        s.serverURL = map["org.serverURL"] ?? ""
+        s.email = map["org.email"] ?? ""
+        s.nodeID = map["org.nodeID"]
+        s.lastSync = map["org.lastSync"].flatMap(Double.init)
+        s.taskCursor = map["org.taskCursor"]
+        s.eventCursor = map["org.eventCursor"]
+        s.workspace = map["org.workspace"] ?? ""
         return s
     }
 
@@ -1021,6 +1102,79 @@ public final class SuperagentStore {
             try setKV("org.taskCursor", s.taskCursor)
             try setKV("org.eventCursor", s.eventCursor)
             try setKV("org.workspace", s.workspace.nilIfEmpty)
+        }
+    }
+
+    // MARK: - 历史快照与已投递信箱清理
+
+    /// 清理超过保留期的已送达 `relay` 记录，并裁剪超过 `keepArchiveCount` 数量上限的已结束工单归档快照（绝不删除打开工单的归档）。
+    @discardableResult
+    public func pruneHistoricalData(
+        now: Double = Date().timeIntervalSince1970,
+        relayRetention: Double = 7 * 86400,
+        keepArchiveCount: Int = 300
+    ) throws -> Int {
+        let cutoff = now - relayRetention
+        let keep = max(0, keepArchiveCount)
+        let hasExpiredRelays = try db.query(
+            "SELECT 1 FROM relay WHERE delivered_at IS NOT NULL AND delivered_at < ? LIMIT 1",
+            [.real(cutoff)]
+        ).first != nil
+        let archiveCount = Int(try db.query("SELECT COUNT(*) FROM kv WHERE key GLOB 'ticket.archive.*'").first?.int(0) ?? 0)
+        guard hasExpiredRelays || archiveCount > keep else { return 0 }
+
+        func selectArchiveKeysToDelete() throws -> [String] {
+            guard archiveCount > keep else { return [] }
+            let prefix = "ticket.archive."
+            let archiveKeys = try db.query("SELECT key FROM kv WHERE key GLOB 'ticket.archive.*'").compactMap { r -> (key: String, id: Int64)? in
+                let k = r.text(0)
+                guard let id = Int64(k.dropFirst(prefix.count)) else { return nil }
+                return (k, id)
+            }
+            guard archiveKeys.count > keep else { return [] }
+
+            var ticketMeta: [Int64: (status: String, updatedAt: Double)] = [:]
+            for chunk in Self.chunks(archiveKeys.map(\.id), size: 400) {
+                let rows = try db.query(
+                    "SELECT id, status, updated_at FROM ticket WHERE id IN (\(Self.marks(chunk.count)))",
+                    chunk.map(SQLValue.int)
+                )
+                for r in rows {
+                    ticketMeta[r.int(0)] = (r.text(1), r.double(2))
+                }
+            }
+
+            let endedArchives = archiveKeys.compactMap { entry -> (key: String, id: Int64, updatedAt: Double)? in
+                if let meta = ticketMeta[entry.id] {
+                    guard meta.status != TicketStatus.open.rawValue else { return nil }
+                    return (entry.key, entry.id, meta.updatedAt)
+                }
+                return (entry.key, entry.id, -Double.infinity)
+            }.sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id > rhs.id
+            }
+            guard endedArchives.count > keep else { return [] }
+            return endedArchives.dropFirst(keep).map(\.key)
+        }
+
+        if !hasExpiredRelays, try selectArchiveKeysToDelete().isEmpty {
+            return 0
+        }
+
+        return try db.transaction {
+            var removed = try db.run(
+                "DELETE FROM relay WHERE delivered_at IS NOT NULL AND delivered_at < ?",
+                [.real(cutoff)]
+            )
+            let keysToDelete = try selectArchiveKeysToDelete()
+            for chunk in Self.chunks(keysToDelete, size: 400) {
+                removed += try db.run(
+                    "DELETE FROM kv WHERE key IN (\(Self.marks(chunk.count)))",
+                    chunk.map(SQLValue.text)
+                )
+            }
+            return removed
         }
     }
 }

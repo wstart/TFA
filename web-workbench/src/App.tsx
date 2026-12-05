@@ -9,7 +9,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { api, setCsrfToken, setUnauthorizedHandler } from './api';
+import { api, fetchSnapshot, setCsrfToken, setUnauthorizedHandler } from './api';
 import { AuthGate } from './AuthGate';
 import { KnowledgeView } from './KnowledgeView';
 import { AssignModal, NewTaskModal } from './Modals';
@@ -110,7 +110,9 @@ export function App() {
 
   const loadSnapshot = useCallback(async (force = false) => {
     try {
-      const data = await api.snapshot();
+      const knownSig = !force && sigRef.current ? sigRef.current : undefined;
+      const data = await fetchSnapshot(knownSig);
+      if ('unchanged' in data && data.unchanged === true) return;
       if (!force && data.signature && data.signature === sigRef.current) return;
       sigRef.current = data.signature;
       setSnapshot(data);

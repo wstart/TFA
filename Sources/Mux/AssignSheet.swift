@@ -133,11 +133,20 @@ struct AssignSheet: View {
         _scope = State(initialValue: inferredScope)
     }
 
-    /// 分段控件的选项：你 + 各角色（按 `roles` 顺序）；项当前的角色不在列表里也补上，免得没得选。
-    private var options: [Assignee] {
+    /// 分段控件的选项：你 + 各角色（按 `roles` 顺序）+ 未定（分批推进或取消分配）；项当前的角色不在列表里也补上，免得没得选。
+    static func makeOptions(roles: [Role], currentAssignees: [Assignee] = []) -> [Assignee] {
         var list: [Assignee] = [.you] + roles.map { .agent(role: $0.name) }
-        for r in rows where r.to.isAgent && !list.contains(r.to) { list.append(r.to) }
+        for assignee in currentAssignees where assignee.isAgent && !list.contains(assignee) {
+            list.append(assignee)
+        }
+        if !list.contains(.unassigned) {
+            list.append(.unassigned)
+        }
         return list
+    }
+
+    private var options: [Assignee] {
+        Self.makeOptions(roles: roles, currentAssignees: rows.map(\.to))
     }
     /// 已完成的项合成一行「第 1–3 项已完成，不能改派」，不占一行一个。
     private var doneOrds: [Int] { rows.filter { $0.item.status == .done }.map(\.item.ord) }
@@ -194,7 +203,7 @@ struct AssignSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
             Text("谁来做 · \(view.task.label) \(view.task.title)").font(Theme.Font.headerTitle).lineLimit(2)
-            Text("每一项选你或某个角色的 Agent。默认是智能建议，可以改。交给 Agent 的项会开工单；在哪个目录、能否改文件由角色决定。")
+            Text("每一项选你、某个角色或留为「未定」分批推进。默认是智能建议，可以改。交给角色的项会开工单；在哪个目录、能否改文件由角色决定。")
                 .font(.caption).foregroundStyle(Theme.textTertiary).fixedSize(horizontal: false, vertical: true)
             if openRows.count >= 2 {
                 HStack(spacing: Theme.Space.sm) {

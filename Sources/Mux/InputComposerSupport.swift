@@ -158,12 +158,17 @@ enum InputComposerPasteHandler {
 // MARK: - 上下文选择辅助模型与输入信封构建器（纯函数，可测）
 
 enum InputComposerScopeSelection: Equatable, Sendable {
-    /// 默认跟随左侧栏或当前清单筛选的项目目录。
+    /// 默认跟随左侧栏或当前清单筛选的项目目录（未筛选时自动启用四级目录推导）。
     case followFilter
-    /// 用户在 `@ 项目` 菜单或面板中显式选定的目录。
+    /// 用户在 `@ 项目` 菜单、面板或任务挂接中显式选定的目录。
     case explicit(String)
     /// 用户主动点 `×` 移除了当前项目限定。
     case cleared
+
+    /// 语义别名：与 `.explicit` 等价，便于外部挂接（如从任务卡 `⌘L` 带入目录）直接指定自定义范围。
+    static func custom(_ path: String) -> InputComposerScopeSelection {
+        .explicit(path)
+    }
 
     func resolvedScope(activeFilter: String?) -> String {
         switch self {
@@ -176,7 +181,7 @@ enum InputComposerScopeSelection: Equatable, Sendable {
         }
     }
 
-    private static func cleanPath(_ raw: String?) -> String {
+    static func cleanPath(_ raw: String?) -> String {
         guard var p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
             return ""
         }
@@ -184,6 +189,115 @@ enum InputComposerScopeSelection: Equatable, Sendable {
             p.removeLast()
         }
         return p
+    }
+}
+
+struct ResolvedComposerScope: Equatable, Sendable {
+    let path: String
+    let isInferred: Bool
+}
+
+struct InlineTokenResolution: Equatable, Sendable {
+    var scope: String?
+    var referencedTasks: [Int64]
+    var referencedKnowledge: [KnowledgeRef]
+}
+
+enum InputComposerAttachmentEvent: Equatable, Sendable {
+    case knowledge(id: Int64, title: String, scope: String)
+    case task(id: Int64)
+
+    static func parseAttachKnowledge(_ userInfo: [AnyHashable: Any]?) -> InputComposerAttachmentEvent? {
+        guard let info = userInfo, let id = extractInt64(info["id"]), id > 0 else { return nil }
+        let title = (info["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let scope = InputComposerScopeSelection.cleanPath(info["scope"] as? String)
+        return .knowledge(id: id, title: title, scope: scope)
+    }
+
+    static func parseAttachTask(_ userInfo: [AnyHashable: Any]?) -> InputComposerAttachmentEvent? {
+        guard let info = userInfo,
+              let id = extractInt64(info["taskID"]) ?? extractInt64(info["id"]),
+              id > 0 else { return nil }
+        return .task(id: id)
+    }
+
+    private static func extractInt64(_ raw: Any?) -> Int64? {
+        if let v = raw as? Int64 { return v }
+        if let v = raw as? Int { return Int64(v) }
+        if let v = raw as? NSNumber { return v.int64Value }
+        if let s = raw as? String, let v = Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
+        return nil
+    }
+}
+
+/// 跨页面挂接暂存桥：当用户在「知识库」或「任务卡详情」触发挂接时，`EmbeddedRouterBar` 可能尚在下一帧挂载途中；
+/// 此桥同时配合 `.onReceive`（已挂载即时响应）与 `.onAppear`（刚切回清单时补领），确保挂接 100% 不丢且不重复。
+@MainActor
+final class InputComposerNotificationBridge {
+    static let attachKnowledgeNotification = Notification.Name("tfa.composer.attachKnowledge")
+    static let attachTaskNotification = Notification.Name("tfa.composer.attachTask")
+
+    static let shared = InputComposerNotificationBridge()
+
+    private struct PendingEntry {
+        let event: InputComposerAttachmentEvent
+        let timestamp: TimeInterval
+    }
+
+    private var pending: [PendingEntry] = []
+    private var tokens: [NSObjectProtocol] = []
+
+    private init() {
+        installObserversIfNeeded()
+    }
+
+    func ensureInstalled() {
+        installObserversIfNeeded()
+    }
+
+    private func installObserversIfNeeded() {
+        guard tokens.isEmpty else { return }
+        let center = NotificationCenter.default
+        let kbToken = center.addObserver(forName: Self.attachKnowledgeNotification, object: nil, queue: nil) { [weak self] note in
+            guard let event = InputComposerAttachmentEvent.parseAttachKnowledge(note.userInfo) else { return }
+            let now = Date().timeIntervalSince1970
+            MainActor.assumeIsolated {
+                self?.record(event, at: now)
+            }
+        }
+        let taskToken = center.addObserver(forName: Self.attachTaskNotification, object: nil, queue: nil) { [weak self] note in
+            guard let event = InputComposerAttachmentEvent.parseAttachTask(note.userInfo) else { return }
+            let now = Date().timeIntervalSince1970
+            MainActor.assumeIsolated {
+                self?.record(event, at: now)
+            }
+        }
+        tokens = [kbToken, taskToken]
+    }
+
+    private func record(_ event: InputComposerAttachmentEvent, at now: TimeInterval) {
+        pruneExpired(now: now)
+        if !pending.contains(where: { $0.event == event }) {
+            pending.append(PendingEntry(event: event, timestamp: now))
+        }
+    }
+
+    func consumeMatching(_ event: InputComposerAttachmentEvent) {
+        pending.removeAll { $0.event == event }
+    }
+
+    func drainRecent(now: TimeInterval = Date().timeIntervalSince1970) -> [InputComposerAttachmentEvent] {
+        pruneExpired(now: now)
+        let events = pending.map(\.event)
+        pending.removeAll()
+        return events
+    }
+
+    private func pruneExpired(now: TimeInterval) {
+        pending.removeAll { now - $0.timestamp > 3.0 }
+        if pending.count > 16 {
+            pending.removeFirst(pending.count - 16)
+        }
     }
 }
 
@@ -293,7 +407,213 @@ enum InputComposerContextBuilder {
         }
     }
 
-    /// 组装多模态输入信封：保留原始多行 Markdown 换行、去重排序关联引用并携带速度档位。
+    /// 计算输入舱当前生效的目标项目目录：
+    /// 1. `.cleared` 明确返回空；
+    /// 2. `.explicit` 返回用户指定或外部挂接的项目目录；
+    /// 3. `.followFilter` 优先取列表筛选目录；当筛选为「全部项目」时，自动调用 `AppModel.inferProjectDirectory` 四级目录推导（含内联 `@项目` 识别）兜底。
+    @MainActor
+    static func resolveEffectiveScope(
+        selection: InputComposerScopeSelection,
+        activeFilter: String?,
+        text: String = "",
+        knownProjects: [InputComposerProjectOption] = [],
+        selectedWorkspace: String?,
+        allWorkspaces: [String],
+        openTaskScopes: [String] = [],
+        fallbackDir: String = "",
+        isDirectory: (String) -> Bool = ScopeGuess.isDirectory
+    ) -> ResolvedComposerScope {
+        switch selection {
+        case .cleared:
+            return ResolvedComposerScope(path: "", isInferred: false)
+        case .explicit:
+            return ResolvedComposerScope(path: selection.resolvedScope(activeFilter: activeFilter), isInferred: false)
+        case .followFilter:
+            let filterScope = selection.resolvedScope(activeFilter: activeFilter)
+            if !filterScope.isEmpty {
+                return ResolvedComposerScope(path: filterScope, isInferred: false)
+            }
+            if !text.isEmpty, let inlineScope = resolveInlineTokens(text: text, knownProjects: knownProjects).scope, !inlineScope.isEmpty {
+                return ResolvedComposerScope(path: inlineScope, isInferred: true)
+            }
+            let uniqueOpenScopes = Array(
+                Set(openTaskScopes.map { InputComposerScopeSelection.cleanPath($0) }.filter { !$0.isEmpty })
+            )
+            let effectiveFallback = uniqueOpenScopes.count == 1 ? uniqueOpenScopes[0] : fallbackDir
+            let inferred = AppModel.inferProjectDirectory(
+                explicit: "",
+                text: text,
+                selectedWorkspace: selectedWorkspace,
+                allWorkspaces: allWorkspaces,
+                fallbackDir: effectiveFallback,
+                isDirectory: isDirectory
+            )
+            return ResolvedComposerScope(path: inferred, isInferred: !inferred.isEmpty)
+        }
+    }
+
+    /// 识别正文中的内联 `@<项目名>`、`#A-<数字>` 与 `#K-<数字>` 标记（纯函数）：
+    /// - `@<项目名>`：大小写不敏感匹配已知项目名称或目录末级名（排除邮箱前缀）；
+    /// - `#A-<数字>`：提取正整数任务 ID（若提供 `knownTaskIDs` 则仅保留已知集合内条目）；
+    /// - `#K-<数字>`：提取正整数知识卡 `KnowledgeRef.knowledge(id)`（若提供 `knownKnowledge` 则仅保留已知集合内条目）。
+    static func resolveInlineTokens(
+        text: String,
+        knownProjects: [InputComposerProjectOption] = [],
+        knownTaskIDs: Set<Int64>? = nil,
+        knownKnowledge: Set<Int64>? = nil
+    ) -> InlineTokenResolution {
+        let normalized = InputComposerPasteHandler.normalizeMultilineText(text)
+        guard !normalized.isEmpty else {
+            return InlineTokenResolution(scope: nil, referencedTasks: [], referencedKnowledge: [])
+        }
+
+        // 1. 构建候选项目匹配表（按关键字长度降序，优先最长精确匹配，避免短前缀抢占）
+        var projectCandidates: [(key: String, path: String)] = []
+        for proj in knownProjects {
+            let cleanPath = InputComposerScopeSelection.cleanPath(proj.path)
+            guard !cleanPath.isEmpty else { continue }
+            let rawName = proj.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseName = URL(fileURLWithPath: cleanPath).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            for candidate in [rawName, baseName] where !candidate.isEmpty {
+                if !projectCandidates.contains(where: { $0.key.caseInsensitiveCompare(candidate) == .orderedSame && $0.path == cleanPath }) {
+                    projectCandidates.append((key: candidate, path: cleanPath))
+                }
+            }
+        }
+        projectCandidates.sort { lhs, rhs in
+            if lhs.key.count != rhs.key.count {
+                return lhs.key.count > rhs.key.count
+            }
+            return false
+        }
+
+        var matchedScope: String?
+        var tasks: [Int64] = []
+        var knowledge: [KnowledgeRef] = []
+
+        var idx = normalized.startIndex
+        while idx < normalized.endIndex {
+            let ch = normalized[idx]
+
+            // 解析 @<项目名>
+            if ch == "@", matchedScope == nil, !projectCandidates.isEmpty {
+                let validPrefix: Bool = {
+                    guard idx > normalized.startIndex else { return true }
+                    let prev = normalized[normalized.index(before: idx)]
+                    return !isEmailOrASCIIIdentifierPrefix(prev)
+                }()
+                if validPrefix {
+                    let afterAt = normalized.index(after: idx)
+                    let remainingCount = normalized.distance(from: afterAt, to: normalized.endIndex)
+                    for candidate in projectCandidates where remainingCount >= candidate.key.count {
+                        let endIdx = normalized.index(afterAt, offsetBy: candidate.key.count)
+                        let slice = String(normalized[afterAt..<endIdx])
+                        guard slice.caseInsensitiveCompare(candidate.key) == .orderedSame else { continue }
+                        if isValidProjectTokenBoundary(key: candidate.key, text: normalized, endIndex: endIdx) {
+                            matchedScope = candidate.path
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 解析 #A-<digits> 与 #K-<digits>
+            if ch == "#" {
+                let validPrefix: Bool = {
+                    guard idx > normalized.startIndex else { return true }
+                    let prev = normalized[normalized.index(before: idx)]
+                    return !isASCIIAlphanumericOrUnderscore(prev)
+                }()
+                if validPrefix {
+                    let afterHash = normalized.index(after: idx)
+                    if afterHash < normalized.endIndex {
+                        let kindChar = normalized[afterHash]
+                        let isTaskToken = (kindChar == "A" || kindChar == "a")
+                        let isKnowledgeToken = (kindChar == "K" || kindChar == "k")
+                        if isTaskToken || isKnowledgeToken {
+                            let dashIdx = normalized.index(after: afterHash)
+                            if dashIdx < normalized.endIndex, normalized[dashIdx] == "-" {
+                                let digitsStart = normalized.index(after: dashIdx)
+                                var digitsEnd = digitsStart
+                                while digitsEnd < normalized.endIndex, isASCIIDigit(normalized[digitsEnd]) {
+                                    digitsEnd = normalized.index(after: digitsEnd)
+                                }
+                                let validSuffix = digitsEnd == normalized.endIndex || !isASCIIAlphanumericOrUnderscore(normalized[digitsEnd])
+                                if digitsEnd > digitsStart, validSuffix,
+                                   let parsedID = Int64(normalized[digitsStart..<digitsEnd]), parsedID > 0 {
+                                    if isTaskToken {
+                                        if knownTaskIDs == nil || knownTaskIDs?.contains(parsedID) == true {
+                                            if !tasks.contains(parsedID) {
+                                                tasks.append(parsedID)
+                                            }
+                                        }
+                                    } else if isKnowledgeToken {
+                                        if knownKnowledge == nil || knownKnowledge?.contains(parsedID) == true {
+                                            let ref = KnowledgeRef.knowledge(parsedID)
+                                            if !knowledge.contains(ref) {
+                                                knowledge.append(ref)
+                                            }
+                                        }
+                                    }
+                                    idx = digitsEnd
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            idx = normalized.index(after: idx)
+        }
+
+        return InlineTokenResolution(
+            scope: matchedScope,
+            referencedTasks: tasks,
+            referencedKnowledge: knowledge
+        )
+    }
+
+    private static func isASCIIDigit(_ c: Character) -> Bool {
+        guard let scalar = c.unicodeScalars.first, c.unicodeScalars.count == 1 else { return false }
+        return scalar.value >= 48 && scalar.value <= 57
+    }
+
+    private static func isASCIIAlphanumericOrUnderscore(_ c: Character) -> Bool {
+        guard let scalar = c.unicodeScalars.first, c.unicodeScalars.count == 1 else { return false }
+        let v = scalar.value
+        return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95
+    }
+
+    private static func isASCIIProjectWordChar(_ c: Character) -> Bool {
+        if isASCIIAlphanumericOrUnderscore(c) { return true }
+        return c == "-"
+    }
+
+    private static func isEmailOrASCIIIdentifierPrefix(_ c: Character) -> Bool {
+        if isASCIIAlphanumericOrUnderscore(c) { return true }
+        return c == "." || c == "+" || c == "-" || c == "/"
+    }
+
+    private static func isValidProjectTokenBoundary(key: String, text: String, endIndex: String.Index) -> Bool {
+        guard endIndex < text.endIndex else { return true }
+        let next = text[endIndex]
+        guard let lastKeyChar = key.last, isASCIIProjectWordChar(lastKeyChar) else {
+            return true
+        }
+        if isASCIIProjectWordChar(next) {
+            return false
+        }
+        if next == "." {
+            let afterDot = text.index(after: endIndex)
+            if afterDot < text.endIndex, isASCIIAlphanumericOrUnderscore(text[afterDot]) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 组装多模态输入信封：保留原始多行 Markdown 换行、自动融合内联 `@项目` / `#A-xx` / `#K-xx` 标记、去重排序关联引用并携带速度档位。
     static func buildEnvelope(
         text: String,
         scope: String,
@@ -302,20 +622,44 @@ enum InputComposerContextBuilder {
         attachments: [InputAttachment],
         autoAssign: Bool,
         mode: InputRouteMode,
-        speedProfile: InputSpeedProfile = .fastAgy
+        speedProfile: InputSpeedProfile = .fastAgy,
+        knownProjects: [InputComposerProjectOption] = [],
+        knownTaskIDs: Set<Int64>? = nil,
+        knownKnowledge: Set<Int64>? = nil,
+        allowInlineScope: Bool = true
     ) -> InputEnvelope {
         let normalizedText = InputComposerPasteHandler.normalizeMultilineText(text)
+        let inlineTokens = resolveInlineTokens(
+            text: normalizedText,
+            knownProjects: knownProjects,
+            knownTaskIDs: knownTaskIDs,
+            knownKnowledge: knownKnowledge
+        )
+
+        var finalScope = scope.trimmingCharacters(in: .whitespacesAndNewlines)
+        if finalScope.isEmpty, allowInlineScope, let inlineScope = inlineTokens.scope {
+            finalScope = inlineScope
+        }
+
         var uniqueTasks: [Int64] = []
         for tid in referencedTasks where !uniqueTasks.contains(tid) {
             uniqueTasks.append(tid)
         }
+        for tid in inlineTokens.referencedTasks where !uniqueTasks.contains(tid) {
+            uniqueTasks.append(tid)
+        }
+
         var uniqueKnowledge: [KnowledgeRef] = []
         for ref in referencedKnowledge where !uniqueKnowledge.contains(ref) {
             uniqueKnowledge.append(ref)
         }
+        for ref in inlineTokens.referencedKnowledge where !uniqueKnowledge.contains(ref) {
+            uniqueKnowledge.append(ref)
+        }
+
         return InputEnvelope(
             text: normalizedText,
-            scope: scope.trimmingCharacters(in: .whitespacesAndNewlines),
+            scope: finalScope,
             referencedTasks: uniqueTasks,
             referencedKnowledge: uniqueKnowledge,
             attachments: attachments,

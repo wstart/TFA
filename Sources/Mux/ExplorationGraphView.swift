@@ -136,6 +136,188 @@ enum ExplorationNodeVisual {
     }
 }
 
+// MARK: - 探索图谱实例缓存与 120Hz 布局投影记忆化缓存（R1-10）
+
+@MainActor
+enum TaskExplorationGraphCache {
+    struct Key: Hashable {
+        let runtimeID: ObjectIdentifier
+        let engineID: ObjectIdentifier?
+        let taskID: Int64
+        let taskUpdatedAt: Double
+        let taskStage: String
+        let taskStatus: String
+        let itemCount: Int
+        let ticketCount: Int
+        let allTasksStamp: Int
+        let knowledgeStamp: Int
+    }
+
+    private struct Entry {
+        let key: Key
+        let taskView: TaskView
+        let graph: TaskExplorationGraph?
+    }
+
+    static let maxEntries = 16
+    private static var entries: [Key: Entry] = [:]
+    private static var order: [Key] = []
+    private(set) static var hitCount: Int = 0
+    private(set) static var missCount: Int = 0
+
+    static func clearCache() {
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        hitCount = 0
+        missCount = 0
+    }
+
+    static func resolve(for view: TaskView, runtime sa: SuperagentRuntime) -> TaskExplorationGraph? {
+        // 显式读取 tasks 与 knowledge 以保持 @Observable 追踪，同时构建轻量内存指纹
+        var tasksHasher = Hasher()
+        tasksHasher.combine(sa.tasks.count)
+        for t in sa.tasks {
+            tasksHasher.combine(t.id)
+            tasksHasher.combine(t.task.updatedAt)
+            tasksHasher.combine(t.task.status.rawValue)
+            tasksHasher.combine(t.task.stage)
+            tasksHasher.combine(t.doneCount)
+            tasksHasher.combine(t.totalCount)
+            tasksHasher.combine(t.tickets.count)
+        }
+
+        var kbHasher = Hasher()
+        kbHasher.combine(sa.knowledge.count)
+        for k in sa.knowledge {
+            kbHasher.combine(k.id)
+            kbHasher.combine(k.entry.updatedAt)
+            kbHasher.combine(k.entry.pinned)
+            kbHasher.combine(k.entry.archived)
+            kbHasher.combine(k.entry.tldr)
+        }
+
+        guard sa.engine != nil else { return nil }
+
+        let key = Key(
+            runtimeID: ObjectIdentifier(sa),
+            engineID: sa.engine.map(ObjectIdentifier.init),
+            taskID: view.id,
+            taskUpdatedAt: view.task.updatedAt,
+            taskStage: view.task.stage,
+            taskStatus: view.task.status.rawValue,
+            itemCount: view.items.count,
+            ticketCount: view.tickets.count,
+            allTasksStamp: tasksHasher.finalize(),
+            knowledgeStamp: kbHasher.finalize()
+        )
+
+        if let cached = entries[key], cached.taskView == view {
+            hitCount &+= 1
+            if order.last != key, let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return cached.graph
+        }
+
+        missCount &+= 1
+        let computed = sa.taskExplorationGraph(view.id)
+        if entries[key] == nil, order.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        entries[key] = Entry(key: key, taskView: view, graph: computed)
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+        }
+        order.append(key)
+        return computed
+    }
+}
+
+@MainActor
+enum ExplorationGraphProjectionCache {
+    struct LayoutCacheKey: Hashable {
+        let focusTaskID: Int64
+        let signature: String
+        let nodeCount: Int
+        let edgeCount: Int
+        let expandAllColdDigests: Bool
+        let expandedDigestIDs: Set<String>
+    }
+
+    private struct Entry {
+        let key: LayoutCacheKey
+        let sourceGraph: TaskExplorationGraph
+        let projected: TaskExplorationGraphLayout.ProjectedGraph
+    }
+
+    static let maxEntries = 16
+    private static var entries: [LayoutCacheKey: Entry] = [:]
+    private static var order: [LayoutCacheKey] = []
+    private(set) static var hitCount: Int = 0
+    private(set) static var missCount: Int = 0
+
+    static func clearCache() {
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        hitCount = 0
+        missCount = 0
+    }
+
+    static func project(
+        _ graph: TaskExplorationGraph,
+        expandAllColdDigests: Bool = false,
+        expandedDigestIDs: Set<String> = []
+    ) -> TaskExplorationGraphLayout.ProjectedGraph {
+        let normalizedExpanded: Set<String> = expandAllColdDigests ? [] : expandedDigestIDs
+        let key = LayoutCacheKey(
+            focusTaskID: graph.focusTaskID,
+            signature: graph.signature,
+            nodeCount: graph.nodes.count,
+            edgeCount: graph.edges.count,
+            expandAllColdDigests: expandAllColdDigests,
+            expandedDigestIDs: normalizedExpanded
+        )
+
+        if let cached = entries[key], cached.sourceGraph == graph {
+            hitCount &+= 1
+            if order.last != key, let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return cached.projected
+        }
+
+        missCount &+= 1
+        let effectiveGraph: TaskExplorationGraph
+        if !expandAllColdDigests && !normalizedExpanded.isEmpty {
+            var filtered = graph
+            filtered.nodes.removeAll { $0.kind == .digest && normalizedExpanded.contains($0.id) }
+            filtered.edges.removeAll { $0.relation == .covers && normalizedExpanded.contains($0.sourceID) }
+            effectiveGraph = filtered
+        } else {
+            effectiveGraph = graph
+        }
+
+        let projected = TaskExplorationGraphLayout.project(
+            effectiveGraph,
+            expandColdDigests: expandAllColdDigests
+        )
+
+        if entries[key] == nil, order.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        entries[key] = Entry(key: key, sourceGraph: graph, projected: projected)
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+        }
+        order.append(key)
+        return projected
+    }
+}
+
 // MARK: - 任务详情页「探索图谱」卡片（渐进披露 + 内嵌 400pt 画布 + 全屏画布）
 
 struct TaskExplorationGraphCard: View {
@@ -145,6 +327,10 @@ struct TaskExplorationGraphCard: View {
     let view: TaskView
     let editable: Bool
     let assign: () -> Void
+    /// 在任务卡内嵌场景启用智能默认折叠（简单单工单线性任务收成 1 行纸面条）；独立挂载沿用 `graph.shouldDefaultExpand`。
+    var smartDefaultCollapse: Bool = false
+    /// 测试或调用方可显式覆盖默认展开态；用户点击展开/收起后的 `manualExpandOverride` 优先级更高。
+    var initialExpandedOverride: Bool? = nil
 
     @State private var manualExpandOverride: [Int64: Bool] = [:]
     @State private var showFullscreen = false
@@ -156,12 +342,48 @@ struct TaskExplorationGraphCard: View {
     @State private var resetLayoutToken: Int = 0
     @State private var fitViewToken: Int = 0
 
+    /// 智能默认展开判断：仅当任务具备值得立刻检视的拓扑结构（多工单 / 退回 / 链接项 / 前置依赖 / 冷分支摘要 / 节点数 > 5）时默认展开，
+    /// 避免简单单工单线性任务的 416pt 画布挤占清单与 Diff。
+    static func shouldExpandByDefault(graph: TaskExplorationGraph, view: TaskView) -> Bool {
+        view.tickets.count > 1
+            || !view.handbacks.isEmpty
+            || !view.linked.isEmpty
+            || !view.task.deps.isEmpty
+            || graph.coldDigestCount > 0
+            || graph.nodes.contains(where: { $0.kind == .digest })
+            || graph.nodes.count > 5
+    }
+
+    static func resolveExpanded(
+        userToggle: Bool?,
+        initialOverride: Bool?,
+        smartDefaultCollapse: Bool,
+        graph: TaskExplorationGraph,
+        view: TaskView
+    ) -> Bool {
+        if let userToggle { return userToggle }
+        if let initialOverride { return initialOverride }
+        if smartDefaultCollapse {
+            return shouldExpandByDefault(graph: graph, view: view)
+        }
+        return graph.shouldDefaultExpand
+    }
+
+    static func compactBarTitle(graph: TaskExplorationGraph) -> String {
+        let nodeCount = graph.nodes.filter { $0.kind != .digest }.count
+        return nodeCount > 0 ? "探索图谱 · \(nodeCount) 个节点" : "探索图谱 · 暂无节点"
+    }
+
     var body: some View {
         let sa = appModel.superagent
-        // 显式追踪任务、知识库与当前任务视图，保证任意执行轮次/回报/关联变化时实时刷新
-        let _ = (sa.tasks.count, sa.knowledge.count, view)
-        if let graph = sa.taskExplorationGraph(view.id) {
-            let expanded = manualExpandOverride[view.id] ?? graph.shouldDefaultExpand
+        if let graph = TaskExplorationGraphCache.resolve(for: view, runtime: sa) {
+            let expanded = Self.resolveExpanded(
+                userToggle: manualExpandOverride[view.id],
+                initialOverride: initialExpandedOverride,
+                smartDefaultCollapse: smartDefaultCollapse,
+                graph: graph,
+                view: view
+            )
             Group {
                 if !expanded {
                     compactBar(graph: graph)
@@ -194,8 +416,9 @@ struct TaskExplorationGraphCard: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
 
-            Text(graph.compactHint.isEmpty ? "探索图谱 · 派单或关联历史后自动展开" : graph.compactHint)
+            Text(Self.compactBarTitle(graph: graph))
                 .font(.system(size: 12.5, weight: .medium))
+                .monospacedDigit()
                 .foregroundStyle(Theme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -212,7 +435,7 @@ struct TaskExplorationGraphCard: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text("展开画布")
+                    Text("展开")
                         .font(.system(size: 12, weight: .medium))
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
@@ -223,8 +446,9 @@ struct TaskExplorationGraphCard: View {
                 .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
             }
-            .buttonStyle(PaperPressButtonStyle())
+            .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
             .help("展开实时因果探索图谱画布")
+            .accessibilityLabel("展开探索图谱")
         }
         .padding(.horizontal, 16)
         .frame(height: 44)
@@ -357,7 +581,7 @@ struct TaskExplorationGraphCard: View {
                 manageLinksButton
             }
 
-            if !graph.shouldDefaultExpand && !isFullscreen {
+            if !isFullscreen {
                 Button("收起") {
                     Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
                         manualExpandOverride[view.id] = false
@@ -365,6 +589,7 @@ struct TaskExplorationGraphCard: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .help("收起探索图谱画布为单行条")
             }
 
             if isFullscreen {
@@ -454,18 +679,11 @@ private struct ExplorationGraphWorkspace: View {
     private static let minScale: CGFloat = 0.35
     private static let maxScale: CGFloat = 1.65
 
-    private var effectiveGraphForProjection: TaskExplorationGraph {
-        guard !expandAllColdDigests, !expandedDigestIDs.isEmpty else { return graph }
-        var filtered = graph
-        filtered.nodes.removeAll { $0.kind == .digest && expandedDigestIDs.contains($0.id) }
-        filtered.edges.removeAll { $0.relation == .covers && expandedDigestIDs.contains($0.sourceID) }
-        return filtered
-    }
-
     var body: some View {
-        let projected = TaskExplorationGraphLayout.project(
-            effectiveGraphForProjection,
-            expandColdDigests: expandAllColdDigests
+        let projected = ExplorationGraphProjectionCache.project(
+            graph,
+            expandAllColdDigests: expandAllColdDigests,
+            expandedDigestIDs: expandedDigestIDs
         )
         let activeHoverID = draggingNodeID == nil ? hoveredNodeID : nil
         let connectedIDs = Self.connectedNodeIDs(for: activeHoverID, in: projected.edges)
@@ -604,9 +822,10 @@ private struct ExplorationGraphWorkspace: View {
                             userMovedViewport = false
                         }
                         DispatchQueue.main.async {
-                            let updatedProjected = TaskExplorationGraphLayout.project(
-                                effectiveGraphForProjection,
-                                expandColdDigests: expandAllColdDigests
+                            let updatedProjected = ExplorationGraphProjectionCache.project(
+                                graph,
+                                expandAllColdDigests: expandAllColdDigests,
+                                expandedDigestIDs: expandedDigestIDs
                             )
                             fitView(projected: updatedProjected, animated: true)
                         }

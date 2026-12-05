@@ -312,7 +312,7 @@ export function AssignModal({
     setScope(task.scope || workspaces[0] || '');
     const map: Record<number, string> = {};
     for (const item of task.items) {
-      map[item.ord] = item.assignee || '你';
+      map[item.ord] = item.assignee ?? '';
     }
     setAllocations(map);
     setInitialSuggest(map);
@@ -336,7 +336,7 @@ export function AssignModal({
             setAllocations((prev) => {
               const next = { ...prev };
               openItems.forEach((item, idx) => {
-                if (!item.assignee && list[idx]?.assignee) {
+                if (!item.assignee && !prev[item.ord] && list[idx]?.assignee) {
                   next[item.ord] = list[idx].assignee;
                 }
               });
@@ -363,6 +363,7 @@ export function AssignModal({
   const openItems = task.items.filter((i) => i.status !== 'done');
   const doneCount = task.items.length - openItems.length;
   const assigneeOptions = [
+    { value: '', label: '未定' },
     { value: '你', label: '你' },
     ...roles.map((r) => ({ value: `agent:${r.name}`, label: r.name })),
   ];
@@ -382,7 +383,7 @@ export function AssignModal({
         scope: scope.trim(),
         allocations: openItems.map((item) => ({
           ord: item.ord,
-          assignee: allocations[item.ord] || '你',
+          assignee: allocations[item.ord] ?? '',
         })),
         one_ticket: oneTicket,
       });
@@ -440,7 +441,7 @@ export function AssignModal({
               <span className="wb-muted small">一键全设为：</span>
               {assigneeOptions.map((opt) => (
                 <button
-                  key={opt.value}
+                  key={opt.value || '__unassigned__'}
                   type="button"
                   className="wb-chip-btn"
                   onClick={() => applyAll(opt.value)}
@@ -470,9 +471,9 @@ export function AssignModal({
                 <div className="wb-segmented small">
                   {assigneeOptions.map((opt) => (
                     <button
-                      key={opt.value}
+                      key={opt.value || '__unassigned__'}
                       type="button"
-                      className={allocations[item.ord] === opt.value ? 'is-active' : ''}
+                      className={(allocations[item.ord] ?? '') === opt.value ? 'is-active' : ''}
                       onClick={() =>
                         setAllocations((prev) => ({ ...prev, [item.ord]: opt.value }))
                       }

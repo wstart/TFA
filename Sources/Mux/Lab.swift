@@ -248,26 +248,18 @@ final class PtyMonitor {
 
     /// The server pid tmux reports for that socket (nil if no server answers).
     nonisolated private static func serverPID(_ socket: [String]) -> pid_t? {
-        guard let tmux = TmuxLocator.find() else { return nil }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: tmux)
-        p.arguments = socket + ["display-message", "-p", "#{pid}"]
-        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
-        do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return pid_t(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let tmux = TmuxLocator.find(),
+              let res = TmuxServer.runSubprocess(executable: tmux, arguments: socket + ["display-message", "-p", "#{pid}"]) else {
+            return nil
+        }
+        return pid_t(String(decoding: res.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     nonisolated private static func runPS() -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/ps")
-        p.arguments = ["-axo", "pid=,ppid=,tty=,command="]
-        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
-        do { try p.run() } catch { return "" }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
+        guard let res = TmuxServer.runSubprocess(executable: "/bin/ps", arguments: ["-axo", "pid=,ppid=,tty=,command="], environment: nil) else {
+            return ""
+        }
+        return String(decoding: res.stdout, as: UTF8.self)
     }
 }
 

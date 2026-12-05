@@ -16,6 +16,8 @@ struct KnowledgeBrowserView: View {
     @State private var expandedIDs: Set<Int64> = []
     @State private var archivedUndo: (id: Int64, title: String)?
     @State private var undoDismissTask: Task<Void, Never>?
+    @FocusState private var focusedEntryID: Int64?
+    @FocusState private var browserFocused: Bool
 
     var body: some View {
         let sa = appModel.superagent
@@ -24,136 +26,173 @@ struct KnowledgeBrowserView: View {
         let filtered = Self.filter(sa.knowledge, search: search, project: selectedProject, tag: selectedTag, engine: sa.engine)
         let pinned = filtered.filter(\.entry.pinned)
         let regular = filtered.filter { !$0.entry.pinned }
+        let filteredEntries = pinned + regular
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                if let e = sa.actionError {
-                    Banner(text: e) {
-                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
-                            sa.actionError = nil
-                        }
+        ScrollViewReader { proxy in
+            ZStack(alignment: .topLeading) {
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .focusable()
+                    .focused($browserFocused)
+                    .focusEffectDisabled()
+                    .accessibilityHidden(true)
+                    .onKeyPress(.downArrow) {
+                        guard !Self.isTextInputFocused() else { return .ignored }
+                        moveFocus(by: 1, in: filteredEntries, proxy: proxy)
+                        return .handled
                     }
-                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
-                }
-
-                if let undo = archivedUndo {
-                    HStack(spacing: Theme.Space.md) {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textSecondary)
-                        Text("已归档「\(undo.title)」")
-                            .font(.callout)
-                            .foregroundStyle(Theme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 8)
-                        Button("撤销") {
-                            undoDismissTask?.cancel()
-                            undoDismissTask = nil
-                            sa.setKnowledgeArchived(undo.id, archived: false)
-                            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
-                                archivedUndo = nil
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        Button {
-                            undoDismissTask?.cancel()
-                            undoDismissTask = nil
-                            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
-                                archivedUndo = nil
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Theme.textTertiary)
-                                .frame(width: 18, height: 18)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 4))
-                        .help("关闭提示")
-                        .accessibilityLabel("关闭提示")
+                    .onKeyPress(.upArrow) {
+                        guard !Self.isTextInputFocused() else { return .ignored }
+                        moveFocus(by: -1, in: filteredEntries, proxy: proxy)
+                        return .handled
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
-                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
-                }
-
-                if sa.unindexedDoneCount > 0 {
-                    backfillBanner(count: sa.unindexedDoneCount)
-                }
-
-                if !sa.knowledge.isEmpty || selectedProject != nil || selectedTag != nil {
-                    filterBar(projects: projects, tags: tags)
-                }
-
-                if sa.knowledge.isEmpty {
-                    emptyState
-                } else if filtered.isEmpty {
-                    Text("没有匹配当前筛选条件的经验卡片。")
-                        .font(Theme.Font.emptyBody)
-                        .foregroundStyle(Theme.textTertiary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, Theme.Space.xxxl)
-                } else {
-                    if !pinned.isEmpty {
-                        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                            HStack(spacing: Theme.Space.sm) {
-                                Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(Theme.brand)
-                                Text("置顶常驻经验").font(Theme.Font.sectionHeader).foregroundStyle(Theme.textPrimary)
-                                CountBadge(count: pinned.count)
-                                Text("同项目派发新工单时自动附带")
-                                    .font(.caption).foregroundStyle(Theme.textTertiary)
-                            }
-                            ForEach(pinned) { kv in
-                                KnowledgeCardRow(
-                                    view: kv,
-                                    expanded: isExpanded(kv.id),
-                                    toggleExpand: { toggle(kv.id) },
-                                    edit: { editingEntry = kv.entry },
-                                    archive: { archiveWithUndo(id: kv.entry.id, title: kv.entry.title) }
-                                )
-                            }
+                    .onKeyPress(.return) {
+                        guard !Self.isTextInputFocused(),
+                              let id = focusedEntryID,
+                              filteredEntries.contains(where: { $0.entry.id == id }) else {
+                            return .ignored
                         }
+                        toggle(id)
+                        return .handled
                     }
 
-                    if !regular.isEmpty {
-                        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                            HStack(spacing: Theme.Space.sm) {
-                                Text(pinned.isEmpty ? "全部知识沉淀" : "按时间沉淀")
-                                    .font(Theme.Font.sectionHeader).foregroundStyle(Theme.textPrimary)
-                                CountBadge(count: regular.count)
-                                if sa.knowledgeRefining {
-                                    Text("· 后台正在提炼总结…").font(.caption).foregroundStyle(Theme.textTertiary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                        if let e = sa.actionError {
+                            Banner(text: e) {
+                                Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                    sa.actionError = nil
                                 }
                             }
-                            ForEach(regular) { kv in
-                                KnowledgeCardRow(
-                                    view: kv,
-                                    expanded: isExpanded(kv.id),
-                                    toggleExpand: { toggle(kv.id) },
-                                    edit: { editingEntry = kv.entry },
-                                    archive: { archiveWithUndo(id: kv.entry.id, title: kv.entry.title) }
-                                )
+                            .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+                        }
+
+                        if let undo = archivedUndo {
+                            HStack(spacing: Theme.Space.md) {
+                                Image(systemName: "archivebox")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.textSecondary)
+                                Text("已归档「\(undo.title)」")
+                                    .font(.callout)
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 8)
+                                Button("撤销") {
+                                    undoDismissTask?.cancel()
+                                    undoDismissTask = nil
+                                    sa.setKnowledgeArchived(undo.id, archived: false)
+                                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                        archivedUndo = nil
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button {
+                                    undoDismissTask?.cancel()
+                                    undoDismissTask = nil
+                                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                        archivedUndo = nil
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Theme.textTertiary)
+                                        .frame(width: 18, height: 18)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 4))
+                                .help("关闭提示")
+                                .accessibilityLabel("关闭提示")
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
+                            .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+                        }
+
+                        if sa.unindexedDoneCount > 0 {
+                            backfillBanner(count: sa.unindexedDoneCount)
+                        }
+
+                        if !sa.knowledge.isEmpty || selectedProject != nil || selectedTag != nil {
+                            filterBar(projects: projects, tags: tags)
+                        }
+
+                        if sa.knowledge.isEmpty {
+                            emptyState
+                        } else if filteredEntries.isEmpty {
+                            Text("没有匹配当前筛选条件的经验卡片。")
+                                .font(Theme.Font.emptyBody)
+                                .foregroundStyle(Theme.textTertiary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, Theme.Space.xxxl)
+                        } else {
+                            if !pinned.isEmpty {
+                                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                                    HStack(spacing: Theme.Space.sm) {
+                                        Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(Theme.brand)
+                                        Text("置顶常驻经验").font(Theme.Font.sectionHeader).foregroundStyle(Theme.textPrimary)
+                                        CountBadge(count: pinned.count)
+                                        Text("同项目派发新工单时自动附带")
+                                            .font(.caption).foregroundStyle(Theme.textTertiary)
+                                    }
+                                    ForEach(pinned) { kv in
+                                        cardRow(kv, in: filteredEntries, proxy: proxy)
+                                    }
+                                }
+                            }
+
+                            if !regular.isEmpty {
+                                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                                    HStack(spacing: Theme.Space.sm) {
+                                        Text(pinned.isEmpty ? "全部知识沉淀" : "按时间沉淀")
+                                            .font(Theme.Font.sectionHeader).foregroundStyle(Theme.textPrimary)
+                                        CountBadge(count: regular.count)
+                                        if sa.knowledgeRefining {
+                                            Text("· 后台正在提炼总结…").font(.caption).foregroundStyle(Theme.textTertiary)
+                                        }
+                                    }
+                                    ForEach(regular) { kv in
+                                        cardRow(kv, in: filteredEntries, proxy: proxy)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: 960, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: archivedUndo?.id)
+            .onAppear {
+                if !focusRequestedEntry(proxy: proxy) {
+                    DispatchQueue.main.async {
+                        if !Self.isTextInputFocused(), focusedEntryID == nil {
+                            browserFocused = true
                         }
                     }
                 }
             }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 24)
-            .frame(maxWidth: 960, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .onDisappear {
+                undoDismissTask?.cancel()
+                undoDismissTask = nil
+            }
+            .onChange(of: appModel.worklistFocusedKnowledgeID) { _, _ in
+                _ = focusRequestedEntry(proxy: proxy)
+            }
+            .onChange(of: filteredEntries.map(\.entry.id)) { _, visibleIDs in
+                if let current = focusedEntryID, !visibleIDs.contains(current) {
+                    focusedEntryID = nil
+                    if !Self.isTextInputFocused() {
+                        browserFocused = true
+                    }
+                }
+            }
         }
-        .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: archivedUndo?.id)
-        .onAppear { focusRequestedEntry() }
-        .onDisappear {
-            undoDismissTask?.cancel()
-            undoDismissTask = nil
-        }
-        .onChange(of: appModel.worklistFocusedKnowledgeID) { _, _ in focusRequestedEntry() }
         .sheet(item: $editingEntry) { entry in
             KnowledgeEditSheet(existing: entry).environment(appModel)
         }
@@ -163,7 +202,76 @@ struct KnowledgeBrowserView: View {
         }
     }
 
-    private func archiveWithUndo(id: Int64, title: String) {
+    private func cardRow(
+        _ kv: KnowledgeView,
+        in entries: [KnowledgeView],
+        proxy: ScrollViewProxy
+    ) -> some View {
+        KnowledgeCardRow(
+            view: kv,
+            expanded: isExpanded(kv.id),
+            focused: $focusedEntryID,
+            toggleExpand: { toggle(kv.id) },
+            edit: { editingEntry = kv.entry },
+            archive: { archiveWithUndo(id: kv.entry.id, title: kv.entry.title, in: entries) },
+            moveFocus: { step in moveFocus(by: step, in: entries, proxy: proxy) }
+        )
+        .id(kv.entry.id)
+    }
+
+    private func moveFocus(by step: Int, in entries: [KnowledgeView], proxy: ScrollViewProxy) {
+        guard let nextID = Self.nextFocusedEntryID(current: focusedEntryID, in: entries, step: step) else { return }
+        focusedEntryID = nextID
+        Theme.Motion.run(Theme.Motion.snap, reduceMotion: reduceMotion) {
+            proxy.scrollTo(nextID)
+        }
+    }
+
+    /// 按界面从上到下的视觉顺序（置顶常驻经验在前，常规沉淀在后）排列过滤后的知识卡片。
+    static func orderedEntries(_ entries: [KnowledgeView]) -> [KnowledgeView] {
+        let pinned = entries.filter(\.entry.pinned)
+        let regular = entries.filter { !$0.entry.pinned }
+        return pinned + regular
+    }
+
+    /// 计算键盘上下方向键移动后的目标卡片 ID（无焦点时按 ↓ 选中第一张，首尾边界自动夹紧不回绕）。
+    static func nextFocusedEntryID(
+        current: Int64?,
+        in entries: [KnowledgeView],
+        step: Int
+    ) -> Int64? {
+        let ordered = orderedEntries(entries)
+        guard !ordered.isEmpty else { return nil }
+        guard step != 0 else { return current }
+        guard let current, let index = ordered.firstIndex(where: { $0.entry.id == current }) else {
+            return ordered.first?.entry.id
+        }
+        let targetIndex = min(max(0, index + step), ordered.count - 1)
+        return ordered[targetIndex].entry.id
+    }
+
+    /// 一键将指定经验卡片挂入「我的工作」主管输入框并聚焦。
+    @MainActor
+    static func sendKnowledgeToSupervisor(entry: KnowledgeEntry, appModel: AppModel) {
+        KnowledgeCardRow.sendKnowledgeToSupervisor(entry: entry, appModel: appModel)
+    }
+
+    @MainActor
+    fileprivate static func isTextInputFocused() -> Bool {
+        guard let responder = (NSApp.keyWindow ?? NSApp.mainWindow)?.firstResponder else { return false }
+        return responder is NSText
+    }
+
+    private func archiveWithUndo(id: Int64, title: String, in entries: [KnowledgeView]) {
+        if focusedEntryID == id {
+            let remaining = entries.filter { $0.entry.id != id }
+            if let idx = entries.firstIndex(where: { $0.entry.id == id }), !remaining.isEmpty {
+                let nextIdx = min(idx, remaining.count - 1)
+                focusedEntryID = remaining[nextIdx].entry.id
+            } else {
+                focusedEntryID = nil
+            }
+        }
         let sa = appModel.superagent
         sa.setKnowledgeArchived(id, archived: true)
         undoDismissTask?.cancel()
@@ -187,10 +295,30 @@ struct KnowledgeBrowserView: View {
         }
     }
 
-    private func focusRequestedEntry() {
-        guard let target = appModel.worklistFocusedKnowledgeID else { return }
-        expandedIDs.insert(target)
+    @discardableResult
+    private func focusRequestedEntry(proxy: ScrollViewProxy? = nil) -> Bool {
+        guard let target = appModel.worklistFocusedKnowledgeID else { return false }
+        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+            _ = expandedIDs.insert(target)
+        }
+        focusedEntryID = target
         appModel.worklistFocusedKnowledgeID = nil
+        if let proxy {
+            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+        }
+        DispatchQueue.main.async {
+            if !Self.isTextInputFocused() {
+                focusedEntryID = target
+                if let proxy {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private func backfillBanner(count: Int) -> some View {
@@ -368,19 +496,43 @@ struct KnowledgeBrowserView: View {
 
 // MARK: - 知识库单张卡片
 
-private struct KnowledgeCardRow: View {
+struct KnowledgeCardRow: View {
+    static let attachKnowledgeNotification = Notification.Name("tfa.composer.attachKnowledge")
+
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let view: KnowledgeView
     let expanded: Bool
+    @FocusState.Binding var focused: Int64?
     let toggleExpand: () -> Void
     let edit: () -> Void
     let archive: () -> Void
+    var moveFocus: (Int) -> Void = { _ in }
     @State private var isHovered = false
+
+    @MainActor
+    static func sendKnowledgeToSupervisor(entry: KnowledgeEntry, appModel: AppModel) {
+        appModel.openWorklist()
+        let trimmedScope = entry.scope.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedScope.isEmpty, appModel.worklistProjectFilter == nil {
+            appModel.worklistProjectFilter = trimmedScope
+        }
+        NotificationCenter.default.post(
+            name: attachKnowledgeNotification,
+            object: nil,
+            userInfo: [
+                "id": entry.id,
+                "title": entry.title,
+                "scope": entry.scope,
+            ]
+        )
+        appModel.focusSupervisorInput()
+    }
 
     var body: some View {
         let sa = appModel.superagent
         let e = view.entry
+        let isFocused = focused == e.id
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
                 Button {
@@ -429,6 +581,15 @@ private struct KnowledgeCardRow: View {
                         .font(.caption)
                         .foregroundStyle(Theme.textTertiary)
                 }
+
+                Button {
+                    Self.sendKnowledgeToSupervisor(entry: e, appModel: appModel)
+                } label: {
+                    Label("发给主管", systemImage: "bubble.left.and.text.bubble.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("将经验 K-\(e.id) 挂入『我的工作』主管输入框并聚焦")
 
                 Button("接着做…") {
                     let ref: KnowledgeRef = e.taskID.map { .task($0) } ?? .knowledge(e.id)
@@ -528,12 +689,34 @@ private struct KnowledgeCardRow: View {
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.card)
-                .stroke(e.pinned || isHovered ? Theme.borderStrong : Theme.border, lineWidth: 1)
+                .stroke(isFocused ? Theme.brand : (e.pinned || isHovered ? Theme.borderStrong : Theme.border), lineWidth: 1)
         )
+        .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: isFocused)
         .animation(Theme.Motion.value(Theme.Motion.micro, reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
         .contentShape(Rectangle())
-        .onTapGesture { toggleExpand() }
+        .onTapGesture {
+            focused = e.id
+            toggleExpand()
+        }
+        .focusable()
+        .focused($focused, equals: e.id)
+        .focusEffectDisabled()
+        .onKeyPress(.return) {
+            guard !KnowledgeBrowserView.isTextInputFocused() else { return .ignored }
+            toggleExpand()
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard !KnowledgeBrowserView.isTextInputFocused() else { return .ignored }
+            moveFocus(-1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            guard !KnowledgeBrowserView.isTextInputFocused() else { return .ignored }
+            moveFocus(1)
+            return .handled
+        }
     }
 }
 
@@ -1125,14 +1308,122 @@ struct ItemSummarySheet: View {
     }
 }
 
+struct TicketArchiveSnapshot: Equatable {
+    struct Stamp: Equatable, Hashable {
+        let runtimeID: ObjectIdentifier
+        let engineID: ObjectIdentifier?
+        let ticketID: Int64
+        let updatedAt: Double?
+        let pendingInputs: Int?
+    }
+
+    let stamp: Stamp
+    let fallbackTicketView: TicketView?
+    let inputs: [TicketInput]
+    let events: [TimelineEvent]
+    let archive: String?
+    let hasReportFile: Bool
+}
+
+@MainActor
+enum TicketArchiveCache {
+    static let maxEntries = 32
+    private static var entries: [TicketArchiveSnapshot.Stamp: TicketArchiveSnapshot] = [:]
+    private static var order: [TicketArchiveSnapshot.Stamp] = []
+    private(set) static var hitCount: Int = 0
+    private(set) static var missCount: Int = 0
+
+    static func clearCache() {
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        hitCount = 0
+        missCount = 0
+    }
+
+    static func stamp(
+        for ticketID: Int64,
+        inMemoryTicketView: TicketView?,
+        runtime sa: SuperagentRuntime
+    ) -> TicketArchiveSnapshot.Stamp {
+        TicketArchiveSnapshot.Stamp(
+            runtimeID: ObjectIdentifier(sa),
+            engineID: sa.engine.map(ObjectIdentifier.init),
+            ticketID: ticketID,
+            updatedAt: inMemoryTicketView?.ticket.updatedAt,
+            pendingInputs: inMemoryTicketView?.pendingInputs
+        )
+    }
+
+    static func resolve(
+        for ticketID: Int64,
+        inMemoryTicketView: TicketView? = nil,
+        runtime sa: SuperagentRuntime
+    ) -> TicketArchiveSnapshot {
+        let resolvedInMemory = inMemoryTicketView ?? sa.views.first(where: { $0.id == ticketID })
+        let key = stamp(for: ticketID, inMemoryTicketView: resolvedInMemory, runtime: sa)
+
+        if let cached = entries[key] {
+            hitCount &+= 1
+            if order.last != key, let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return cached
+        }
+
+        missCount &+= 1
+        let fallbackView = resolvedInMemory == nil ? (try? sa.engine?.view(ticketID)) : nil
+        let effectiveView = resolvedInMemory ?? fallbackView
+        let inputs = sa.inputs(ticketID)
+        let events = sa.events(ticketID)
+        let archive = (try? sa.engine?.store.ticketArchive(ticketID)) ?? nil
+        let hasReportFile: Bool = {
+            guard let rp = effectiveView?.ticket.reportPath, !rp.isEmpty else { return false }
+            if LocalPathProbeCache.isNetworkMountPath(rp) { return false }
+            return FileManager.default.fileExists(atPath: rp)
+        }()
+
+        let snapshot = TicketArchiveSnapshot(
+            stamp: key,
+            fallbackTicketView: fallbackView,
+            inputs: inputs,
+            events: events,
+            archive: archive,
+            hasReportFile: hasReportFile
+        )
+
+        if entries[key] == nil, order.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        entries[key] = snapshot
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+        }
+        order.append(key)
+        return snapshot
+    }
+}
+
 struct TicketArchiveSheet: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let ticketID: Int64
 
-    @State private var showLiveActivity = true
-    @State private var showTerminalSnapshot = false
+    @State private var showLiveActivity: Bool
+    @State private var showTerminalSnapshot: Bool
+    @State private var cachedSnapshot: TicketArchiveSnapshot?
+
+    init(
+        ticketID: Int64,
+        initialShowLiveActivity: Bool = true,
+        initialShowTerminalSnapshot: Bool = false
+    ) {
+        self.ticketID = ticketID
+        self._showLiveActivity = State(initialValue: initialShowLiveActivity)
+        self._showTerminalSnapshot = State(initialValue: initialShowTerminalSnapshot)
+    }
 
     private static let timeFmt: DateFormatter = {
         let f = DateFormatter()
@@ -1142,19 +1433,32 @@ struct TicketArchiveSheet: View {
 
     var body: some View {
         let sa = appModel.superagent
-        let ticketView = sa.views.first(where: { $0.id == ticketID }) ?? (try? sa.engine?.view(ticketID))
-        let inputs = sa.inputs(ticketID)
-        let events = sa.events(ticketID)
-        let archive = (try? sa.engine?.store.ticketArchive(ticketID)) ?? nil
+        let inMemoryTicketView = sa.views.first(where: { $0.id == ticketID })
+        let currentStamp = TicketArchiveCache.stamp(
+            for: ticketID,
+            inMemoryTicketView: inMemoryTicketView,
+            runtime: sa
+        )
+        let snapshot: TicketArchiveSnapshot = {
+            if let cachedSnapshot, cachedSnapshot.stamp == currentStamp {
+                return cachedSnapshot
+            }
+            return TicketArchiveCache.resolve(
+                for: ticketID,
+                inMemoryTicketView: inMemoryTicketView,
+                runtime: sa
+            )
+        }()
+        let ticketView = inMemoryTicketView ?? snapshot.fallbackTicketView
+        let inputs = snapshot.inputs
+        let events = snapshot.events
+        let archive = snapshot.archive
 
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
             if let tv = ticketView {
                 let t = tv.ticket
                 let liveSession = !t.session.isEmpty && appModel.hasLiveLocalTmuxSession(t.session)
-                let hasReportFile: Bool = {
-                    guard let rp = t.reportPath, !rp.isEmpty else { return false }
-                    return FileManager.default.fileExists(atPath: rp)
-                }()
+                let hasReportFile = snapshot.hasReportFile
 
                 headerSection(tv: tv, liveSession: liveSession)
 
@@ -1294,6 +1598,37 @@ struct TicketArchiveSheet: View {
         }
         .padding(Theme.Space.xl)
         .frame(width: 660)
+        .onAppear {
+            refreshSnapshotIfNeeded(stamp: currentStamp, inMemoryTicketView: inMemoryTicketView, runtime: sa)
+        }
+        .onChange(of: currentStamp) { _, newStamp in
+            refreshSnapshotIfNeeded(
+                stamp: newStamp,
+                inMemoryTicketView: sa.views.first(where: { $0.id == ticketID }),
+                runtime: sa
+            )
+        }
+        .task(id: ticketID) {
+            refreshSnapshotIfNeeded(
+                stamp: currentStamp,
+                inMemoryTicketView: sa.views.first(where: { $0.id == ticketID }),
+                runtime: sa
+            )
+            _ = await appModel.refreshLiveLocalSessions()
+        }
+    }
+
+    private func refreshSnapshotIfNeeded(
+        stamp: TicketArchiveSnapshot.Stamp,
+        inMemoryTicketView: TicketView?,
+        runtime sa: SuperagentRuntime
+    ) {
+        guard cachedSnapshot?.stamp != stamp else { return }
+        cachedSnapshot = TicketArchiveCache.resolve(
+            for: ticketID,
+            inMemoryTicketView: inMemoryTicketView,
+            runtime: sa
+        )
     }
 
     // MARK: - 顶部标题与状态徽标

@@ -114,6 +114,7 @@ struct QuickSwitchView: View {
 
     @State private var query = ""
     @State private var highlighted = 0
+    @State private var didExecute = false
     /// Last reported hover location. Used to distinguish a real mouse *move* from the list merely
     /// scrolling under a stationary cursor — only an actual move should steal keyboard highlight.
     @State private var lastHover: CGPoint?
@@ -142,7 +143,7 @@ struct QuickSwitchView: View {
                     .font(.system(size: 15))
                     .foregroundStyle(Theme.textPrimary)
                     .focused($fieldFocused)
-                    .onSubmit { choose(highlighted) }
+                    .onSubmit { choose(highlighted, modifiers: []) }
                 if !query.isEmpty {
                     Button {
                         query = ""
@@ -200,7 +201,7 @@ struct QuickSwitchView: View {
                                 )
                                 .id(idx)
                                 .contentShape(Rectangle())
-                                .onTapGesture { choose(idx) }
+                                .onTapGesture { choose(idx, modifiers: []) }
                                 // Only a genuine cursor move should grab highlight. When ↑/↓
                                 // scroll a row under a stationary mouse the location is
                                 // unchanged, so we leave the keyboard highlight intact.
@@ -233,13 +234,24 @@ struct QuickSwitchView: View {
                 .frame(height: 1)
 
             // 底部纸面提示栏
+            let activeItem = items.indices.contains(highlighted) ? items[highlighted] : nil
+            let secondary = activeItem.map {
+                Self.secondaryActionHint(for: $0, worklistSelected: appModel.worklistSelected)
+            }
             HStack(spacing: Theme.Space.md) {
                 Text("↑↓ 选择")
                 Text("·").foregroundStyle(Theme.textTertiary)
-                Text(enterActionHint(for: items.indices.contains(highlighted) ? items[highlighted] : nil))
+                Text(enterActionHint(for: activeItem))
+                if let powerHint = secondary?.cmdReturn ?? secondary?.optReturn {
+                    Text("·").foregroundStyle(Theme.textTertiary)
+                    Text(powerHint)
+                        .foregroundStyle(Theme.textPrimary)
+                        .fontWeight(.medium)
+                }
                 Spacer(minLength: Theme.Space.sm)
                 Text("⌘K 全局快速跳转")
             }
+            .lineLimit(1)
             .font(.caption)
             .foregroundStyle(Theme.textSecondary)
             .padding(.horizontal, Theme.Space.xl)
@@ -248,7 +260,20 @@ struct QuickSwitchView: View {
         }
         .frame(width: 580, height: 440)
         .background(Theme.surface)
+        .background {
+            Group {
+                Button("") { choose(highlighted, modifiers: .command) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                Button("") { choose(highlighted, modifiers: .option) }
+                    .keyboardShortcut(.return, modifiers: .option)
+            }
+            .buttonStyle(.plain)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
         .onAppear {
+            didExecute = false
             fieldFocused = true
             highlighted = 0
         }
@@ -269,6 +294,21 @@ struct QuickSwitchView: View {
             case .down: jump(to: highlighted + 1)
             default: break
             }
+        }
+        .onKeyPress(keys: [.return]) { keyPress in
+            if keyPress.modifiers.contains(.command) {
+                choose(highlighted, modifiers: .command)
+                return .handled
+            }
+            if keyPress.modifiers.contains(.option) {
+                choose(highlighted, modifiers: .option)
+                return .handled
+            }
+            if !fieldFocused {
+                choose(highlighted, modifiers: [])
+                return .handled
+            }
+            return .ignored
         }
         // Page/Home/End jumps. We clamp every target so an empty result set is safe.
         .onKeyPress(.pageUp) { jump(to: highlighted - 8); return .handled }
@@ -300,11 +340,75 @@ struct QuickSwitchView: View {
         highlighted = min(max(0, target), count - 1)
     }
 
-    private func choose(_ index: Int) {
+    private func choose(_ index: Int, modifiers: EventModifiers = []) {
         let items = results
-        guard items.indices.contains(index) else { return }
-        let selected = items[index]
-        switch selected {
+        guard !didExecute, items.indices.contains(index) else { return }
+        didExecute = true
+        Self.executeItem(items[index], modifiers: modifiers, appModel: appModel, dismiss: { dismiss() })
+    }
+
+    // MARK: - 修饰键进阶动作（⌘↵ / ⌥↵）
+
+    @MainActor
+    static func secondaryActionHint(
+        for item: QuickSwitchItem,
+        worklistSelected: Bool
+    ) -> (cmdReturn: String?, optReturn: String?) {
+        switch item {
+        case .action:
+            return (nil, nil)
+
+        case .task(let tv):
+            if tv.task.isOpen, let first = tv.needsYou.first {
+                switch first {
+                case .answer:
+                    return ("⌘↵ 回答", nil)
+                case .review:
+                    return ("⌘↵ 看改动评审", nil)
+                case .blocked:
+                    if isHandbackNeed(tv) {
+                        return ("⌘↵ 查看退回", nil)
+                   }
+                    return ("⌘↵ 补充说明", nil)
+                case .stalled:
+                    return ("⌘↵ 补充说明", nil)
+                case .failed, .delivery:
+                    return ("⌘↵ 立即重试", nil)
+                }
+            } else if tv.task.isOpen && tv.unassignedCount > 0 {
+                return ("⌘↵ 打开处理", nil)
+            } else if !tv.tickets.isEmpty {
+                return ("⌘↵ 看工单归档", nil)
+            } else {
+                return (nil, nil)
+            }
+
+        case .knowledge:
+            return ("⌘↵ 引用向主管发话", nil)
+
+        case .terminal(let conn):
+            guard conn.host == nil, !conn.isEnded else {
+                return (nil, nil)
+            }
+            if worklistSelected {
+                return (nil, "⌥↵ 全屏终端")
+            } else {
+                return (nil, "⌥↵ 原位抽屉")
+            }
+        }
+    }
+
+    @MainActor
+    static func executeItem(
+        _ item: QuickSwitchItem,
+        modifiers: EventModifiers,
+        appModel: AppModel,
+        dismiss: () -> Void
+    ) {
+        let hasCommand = modifiers.contains(.command)
+        let hasOption = modifiers.contains(.option)
+
+        switch item {
         case .action(let action):
             dismiss()
             switch action {
@@ -325,22 +429,109 @@ struct QuickSwitchView: View {
             }
 
         case .task(let tv):
-            appModel.openWorklist(task: tv.id)
+            guard hasCommand else {
+                appModel.openWorklist(task: tv.id)
+                dismiss()
+                return
+            }
+            if tv.task.isOpen, let first = tv.needsYou.first {
+                switch first {
+                case .answer:
+                    appModel.openWorklist(task: tv.id)
+                    if let tid = resolvedTicketID(for: .answer, in: tv) {
+                        appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tid, kind: .answer)
+                    }
+                case .review:
+                    appModel.openWorklist(task: tv.id)
+                    if let tid = resolvedTicketID(for: .review, in: tv) {
+                        appModel.worklistDiffTicketID = nil
+                        appModel.showTaskDiff(task: tv.id, ticket: tid)
+                    }
+                case .blocked:
+                    appModel.openWorklist(task: tv.id)
+                    if !isHandbackNeed(tv), let tid = resolvedTicketID(for: .blocked, in: tv) {
+                        appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tid, kind: .add)
+                    }
+                case .stalled:
+                    appModel.openWorklist(task: tv.id)
+                    if let tid = resolvedTicketID(for: .stalled, in: tv) {
+                        appModel.ticketFeedback = TicketFeedbackRequest(ticketID: tid, kind: .add)
+                    }
+                case .failed, .delivery:
+                    if let tid = resolvedTicketID(for: first, in: tv) {
+                        appModel.superagent.retry(tid)
+                    } else if tv.canRetry {
+                        appModel.superagent.retryTask(tv.id)
+                    }
+                    appModel.openWorklist(task: tv.id)
+                }
+            } else if tv.task.isOpen && tv.unassignedCount > 0 {
+                appModel.openWorklist(task: tv.id)
+            } else {
+                appModel.openWorklist(task: tv.id)
+                if let latest = tv.tickets.last {
+                    appModel.inspectingTicket = .init(ticketID: latest.id)
+                }
+            }
             dismiss()
 
         case .knowledge(let kv):
-            appModel.openKnowledgeBase(entryID: kv.entry.id)
-            dismiss()
+            if hasCommand {
+                appModel.openWorklist()
+                appModel.worklistTab = .tasks
+                dismiss()
+                NotificationCenter.default.post(
+                    name: Notification.Name("tfa.composer.attachKnowledge"),
+                    object: nil,
+                    userInfo: [
+                        "id": kv.entry.id,
+                        "title": kv.entry.title,
+                        "scope": kv.entry.scope,
+                    ]
+                )
+                DispatchQueue.main.async {
+                    appModel.focusSupervisorInput()
+                }
+            } else {
+                appModel.openKnowledgeBase(entryID: kv.entry.id)
+                dismiss()
+            }
 
         case .terminal(let conn):
             let sessionName = conn.controller.connection.sessionName
+            let isLiveLocal = conn.host == nil && !conn.isEnded && appModel.hasLiveLocalTmuxSession(sessionName)
             dismiss()
-            if appModel.worklistSelected, conn.host == nil, !conn.isEnded, appModel.hasLiveLocalTmuxSession(sessionName) {
+            if hasOption, isLiveLocal {
+                if appModel.worklistSelected {
+                    appModel.activateSessionFullScreen(sessionName)
+                } else {
+                    appModel.openWorklist()
+                    appModel.peekTerminal(sessionName: sessionName)
+                }
+            } else if appModel.worklistSelected, isLiveLocal {
                 appModel.peekTerminal(sessionName: sessionName)
             } else {
                 appModel.reveal(conn.id)
             }
         }
+    }
+
+    private static func isHandbackNeed(_ tv: TaskView) -> Bool {
+        tv.handbackNeed != nil || (tv.ticket(needing: .blocked) == nil && !tv.handbacks.isEmpty)
+    }
+
+    private static func resolvedTicketID(for action: PersonAction, in tv: TaskView) -> Int64? {
+        if action == .review {
+            return tv.ticket(needing: .review)?.id
+                ?? TaskDiff.tickets(tv).last?.id
+                ?? tv.tickets.last(where: { $0.ticket.reviewOf == nil })?.id
+                ?? tv.tickets.last?.id
+                ?? tv.items.compactMap(\.ticketID).last
+        }
+        return tv.ticket(needing: action)?.id
+            ?? tv.tickets.last(where: \.ticket.isOpen)?.id
+            ?? tv.tickets.last?.id
+            ?? tv.items.compactMap(\.ticketID).last
     }
 
     // MARK: - 搜索构建与模糊匹配

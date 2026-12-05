@@ -39,7 +39,7 @@ enum Views {
 
     // MARK: - 工单详情
 
-    static func ticket(_ engine: SuperagentEngine, _ id: Int64) throws -> String {
+    static func ticket(_ engine: SuperagentEngine, _ id: Int64, env: [String: String] = ProcessInfo.processInfo.environment) throws -> String {
         let v = try engine.view(id)
         let t = v.ticket
         var s = "#\(t.id)「\(t.title)」 \(v.stage.label)\(t.endedBy.map { "（由\($0)结束）" } ?? "")\n"
@@ -67,13 +67,19 @@ enum Views {
         if let e = t.deliveryError { s += "\n【送达问题】\(e)\n" }
 
         let inputs = try engine.store.inputs(id)
+        let pending = inputs.filter { $0.deliveredAt == nil }
+        if !pending.isEmpty {
+            let payloadURL = (try? InputPipeStore.writeTicketInputPayload(ticketID: id, inputs: pending, environment: env))
+                ?? SuperagentPaths.ticketPipeDir(id, environment: env).appendingPathComponent("input-\(pending.last!.id).md")
+            s += "\n【待处理新消息】[待处理新消息] 共 \(pending.count) 条（无损信箱文件：\(payloadURL.path)）\n"
+        }
         if inputs.isEmpty {
             s += "\n【消息】没有\n"
         } else {
             s += "\n【消息】\(inputs.count) 条，按时间顺序：\n"
             for (i, m) in inputs.enumerated() {
                 let who = m.kind == .human ? "人" : "TFA"
-                let delivered = m.deliveredAt == nil ? "待送达" : "已送达"
+                let delivered = m.deliveredAt == nil ? "待送达 [待处理新消息]" : "已送达"
                 s += "[\(i + 1)] \(who) · \(delivered) · \(time(m.createdAt))\n\(m.text)\n"
             }
         }

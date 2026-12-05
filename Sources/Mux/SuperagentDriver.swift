@@ -54,20 +54,20 @@ struct SuperagentTmux: Sendable {
     }
 
     static func exec(_ path: String, _ args: [String], cwd: String? = nil) -> (status: Int32, out: String, err: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        p.environment = TmuxServer.utf8Environment()
-        if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return (127, "", "\(error)") }
-        let o = out.fileHandleForReading.readDataToEndOfFile()
-        let e = err.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+        guard let res = TmuxServer.runSubprocess(
+            executable: path,
+            arguments: args,
+            environment: TmuxServer.utf8Environment(),
+            currentDirectory: cwd,
+            captureStderr: true
+        ) else {
+            return (127, "", "无法启动子进程：\(path)")
+        }
+        return (
+            res.status,
+            String(decoding: res.stdout, as: UTF8.self),
+            String(decoding: res.stderr, as: UTF8.self)
+        )
     }
 
     /// 每个会话一个窗格：标记过的 agent 窗格（`@tfa_pane`），没标记就取活动窗格。

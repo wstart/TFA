@@ -207,15 +207,36 @@ extension AppModel {
 
 // MARK: - 视图
 
-/// 任务卡上的「改动」区：头（工单 · 分支 · 文件数 +/−，切换工单、去终端、收起）+ 按文件折叠的只读 diff。
+/// 任务卡上的「改动」区：头（工单 · 分支 · 文件数 +/−，原地评审动作、切换工单、去终端、收起）+ 按文件折叠的只读 diff。
 struct TaskDiffSection: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let view: TaskView
     let ticketID: Int64
+    private let hasPreloadedResult: Bool
     @State private var result: TaskDiffResult?
     @State private var expanded: Set<String> = []
+    @State private var finishing = false
+    @State private var copiedPath: String?
+    @State private var copyResetTask: Task<Void, Never>?
+
+    init(view: TaskView, ticketID: Int64, preloadedResult: TaskDiffResult? = nil) {
+        self.view = view
+        self.ticketID = ticketID
+        self.hasPreloadedResult = preloadedResult != nil
+        _result = State(initialValue: preloadedResult)
+        if let r = preloadedResult {
+            let small = r.files.count <= 3 && r.files.reduce(0) { $0 + $1.lines.count } <= 300
+            _expanded = State(initialValue: small ? Set(r.files.map(\.id)) : [])
+        }
+    }
 
     private var ticket: TicketView? { view.ticket(ticketID) }
+
+    static func copyPath(_ path: String, to pasteboard: NSPasteboard = .general) {
+        pasteboard.clearContents()
+        pasteboard.setString(path, forType: .string)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -233,7 +254,14 @@ struct TaskDiffSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border, lineWidth: 1))
-        .task(id: ticketID) { await reload() }
+        .task(id: ticketID) {
+            guard !hasPreloadedResult else { return }
+            await reload()
+        }
+        .onDisappear { copyResetTask?.cancel() }
+        .sheet(isPresented: $finishing) {
+            TaskFinishSheet(taskID: view.id).environment(appModel)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("工单 #\(ticketID) 的改动")
     }
@@ -250,8 +278,9 @@ struct TaskDiffSection: View {
     }
 
     private var header: some View {
+        let sa = appModel.superagent
         let others = TaskDiff.tickets(view)
-        return HStack(alignment: .firstTextBaseline, spacing: 10) {
+        return HStack(alignment: .center, spacing: 10) {
             Text("改动").font(.system(size: 12, weight: .semibold)).tracking(1).foregroundStyle(Theme.textTertiary)
                 .accessibilityAddTraits(.isHeader)
             if others.count > 1 {
@@ -287,9 +316,52 @@ struct TaskDiffSection: View {
             Button("终端") { appModel.goToTicket(ticketID) }
                 .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
                 .help("前往工单 #\(ticketID) 的终端")
+            if view.task.isOpen {
+                reviewActions(sa)
+            }
             Button { appModel.worklistDiffTicketID = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Theme.textTertiary)
                 .help("收起改动").accessibilityLabel("收起改动")
+        }
+    }
+
+    @ViewBuilder private func reviewActions(_ sa: SuperagentRuntime) -> some View {
+        if view.task.stageKind == .review {
+            Button("打回…") {
+                appModel.taskFeedback = TaskFeedbackRequest(taskID: view.id)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("意见送给原工单；没有工单的项会成为新的清单项")
+
+            Button(sa.mergingTasks.contains(view.id) ? "合并中…" : "完成任务…") {
+                finishing = true
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(sa.mergingTasks.contains(view.id))
+            .help("先看要合并的分支、没有分支的工单和没做完的项，确认后合并并完成")
+        } else if let t = ticket, t.stage.needsPerson == .review {
+            Button("打回…") {
+                appModel.ticketFeedback = TicketFeedbackRequest(ticketID: t.id, kind: .reject)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(sa.merging.contains(t.id) ? "合并中…" : "通过工单 #\(t.id)") {
+                sa.approve(t.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(sa.merging.contains(t.id))
+            .help(t.ticket.branch.isEmpty ? "结单" : "把 \(t.ticket.branch) 合并进主仓库当前分支，然后结单")
+        } else {
+            Button("打回…") {
+                appModel.taskFeedback = TaskFeedbackRequest(taskID: view.id)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("退回重做当前任务或指定清单项")
         }
     }
 
@@ -317,32 +389,81 @@ struct TaskDiffSection: View {
         }
     }
 
+    private func copyPathButton(for path: String) -> some View {
+        let isCopied = copiedPath == path
+        return Button {
+            Self.copyPath(path)
+            copyResetTask?.cancel()
+            Theme.Motion.run(Theme.Motion.micro, reduceMotion: reduceMotion) {
+                copiedPath = path
+            }
+            copyResetTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                guard !Task.isCancelled else { return }
+                Theme.Motion.run(Theme.Motion.micro, reduceMotion: reduceMotion) {
+                    if copiedPath == path { copiedPath = nil }
+                }
+            }
+        } label: {
+            Group {
+                if isCopied {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("已复制")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.Status.positive)
+                } else {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 5)
+            .frame(height: 20)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 4))
+        .help("复制文件路径：\(path)")
+        .accessibilityLabel(isCopied ? "已复制文件路径 \(path)" : "复制文件路径 \(path)")
+    }
+
     private func fileBlock(_ f: FileDiff) -> some View {
         let open = expanded.contains(f.id)
         return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if open { expanded.remove(f.id) } else { expanded.insert(f.id) }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: open ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.textTertiary).frame(width: 12)
-                    Text(f.change.rawValue).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(f.change == .deleted ? Theme.Status.error : f.change == .added ? Theme.Status.positive : Theme.textTertiary)
-                        .frame(width: 12)
-                    Text(f.oldPath.map { "\($0) → \(f.path)" } ?? f.path)
-                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1).truncationMode(.head).help(f.path)
-                    Spacer(minLength: 8)
-                    if f.change != .binary {
-                        Text("+\(f.added)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.Status.positive)
-                        Text("−\(f.removed)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.Status.error)
+            HStack(spacing: 6) {
+                Button {
+                    if open { expanded.remove(f.id) } else { expanded.insert(f.id) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                            .frame(width: 12)
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                            .animation(Theme.Motion.value(Theme.Motion.snap, reduceMotion: reduceMotion), value: open)
+                        Text(f.change.rawValue).font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(f.change == .deleted ? Theme.Status.error : f.change == .added ? Theme.Status.positive : Theme.textTertiary)
+                            .frame(width: 12)
+                        Text(f.oldPath.map { "\($0) → \(f.path)" } ?? f.path)
+                            .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1).truncationMode(.head).help(f.path)
+                        Spacer(minLength: 4)
                     }
+                    .contentShape(Rectangle())
                 }
-                .padding(.vertical, 7).padding(.horizontal, 8)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(f.path)，增加 \(f.added) 行，删除 \(f.removed) 行，\(open ? "收起" : "展开")")
+
+                copyPathButton(for: f.path)
+
+                if f.change != .binary {
+                    Text("+\(f.added)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.Status.positive)
+                    Text("−\(f.removed)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.Status.error)
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(f.path)，增加 \(f.added) 行，删除 \(f.removed) 行，\(open ? "收起" : "展开")")
+            .padding(.vertical, 7).padding(.horizontal, 8)
             if open {
                 VStack(alignment: .leading, spacing: 0) {
                     if f.change == .binary {

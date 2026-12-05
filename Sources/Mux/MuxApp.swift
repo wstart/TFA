@@ -48,7 +48,8 @@ struct MuxApp: App {
                 }
                 .keyboardShortcut("t", modifiers: .command)
 
-                Button("向主管发话") {
+                let focusedTaskID = (appModel.worklistSelected && !appModel.worklistShowsSettings) ? appModel.worklistTaskID : nil
+                Button(focusedTaskID.map { "向主管发话（关联 A-\($0)）" } ?? "向主管发话") {
                     appModel.focusSupervisorInput()
                 }
                 .keyboardShortcut("l", modifiers: .command)
@@ -165,6 +166,7 @@ struct MuxApp: App {
             .environment(appModel)
             .frame(minWidth: 900, minHeight: 560)
             .onAppear {
+                InputComposerNotificationBridge.shared.ensureInstalled()
                 delegate.appModel = appModel
                 NSApplication.shared.setActivationPolicy(.regular)
                 appModel.applyAppearance()
@@ -213,13 +215,18 @@ extension AppModel {
         }
     }
 
-    /// 切回「我的工作 · 清单」并聚焦顶部主管发话输入框（兼容跨页挂载与弹窗收起后的焦点移交）。
+    /// 切回「我的工作 · 清单」并聚焦顶部主管发话输入框（若当前正在查看任务卡，自动挂接该任务并返回清单）。
     func focusSupervisorInput() {
+        InputComposerNotificationBridge.shared.ensureInstalled()
         guard worklistAvailable else {
             openSuperagent()
             return
         }
+        let attachedTaskID: Int64? = (worklistSelected && !worklistShowsSettings) ? worklistTaskID : nil
         peekingSessionName = nil
+        if attachedTaskID != nil {
+            worklistTaskID = nil
+        }
         if !worklistSelected || worklistShowsSettings || worklistTaskID != nil {
             openWorklist()
         }
@@ -227,6 +234,13 @@ extension AppModel {
             worklistTab = .tasks
         }
         syncEmbeddedRouterViewing()
+        if let tid = attachedTaskID {
+            NotificationCenter.default.post(
+                name: InputComposerNotificationBridge.attachTaskNotification,
+                object: nil,
+                userInfo: ["taskID": tid]
+            )
+        }
         routerInputFocusPulse &+= 1
         DispatchQueue.main.async { [weak self] in
             self?.routerInputFocusPulse &+= 1

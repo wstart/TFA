@@ -10,12 +10,14 @@ extension SuperagentRuntime {
         return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
     }
 
+    static let maxArchiveCheckedTickets = 500
+
     func startKnowledgeWorker() {
         kickKnowledge()
         knowledgeLoop = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
-                await self?.knowledgePass()
+                await self?.knowledgePass(force: false)
             }
         }
     }
@@ -23,15 +25,51 @@ extension SuperagentRuntime {
     func kickKnowledge() {
         guard engine != nil, !knowledgeBusy else { return }
         Task { @MainActor [weak self] in
-            await self?.knowledgePass()
+            await self?.knowledgePass(force: true)
         }
+    }
+
+    private func shouldRunKnowledgePass(engine: SuperagentEngine) -> Bool {
+        let readerChanged = readerEngine.map { $0.store.dataVersion != lastKnowledgeReaderVersion } ?? false
+        if engine.store.dataVersion != lastKnowledgeVersion
+            || readerChanged
+            || reloadSeq != lastKnowledgeReloadSeq {
+            return true
+        }
+        if knowledgeRefining { return true }
+        if mdSyncedStamp.isEmpty, !knowledge.isEmpty { return true }
+        return knowledge.contains { v in
+            v.entry.needsRefine
+                || v.entry.mdPath.isEmpty
+                || mdSyncedStamp[v.entry.id] != v.entry.updatedAt
+        }
+    }
+
+    private func recordKnowledgeStoreStamp(engine: SuperagentEngine) {
+        lastKnowledgeVersion = engine.store.dataVersion
+        lastKnowledgeReaderVersion = readerEngine?.store.dataVersion ?? -1
+        lastKnowledgeReloadSeq = reloadSeq
+    }
+
+    func noteArchiveChecked(_ id: Int64) {
+        guard !archiveCheckedTicketIDs.contains(id) else { return }
+        if archiveCheckedTicketIDs.count >= Self.maxArchiveCheckedTickets {
+            let dropCount = archiveCheckedTicketIDs.count - (Self.maxArchiveCheckedTickets - 1)
+            for oldest in archiveCheckedTicketIDs.sorted().prefix(dropCount) {
+                archiveCheckedTicketIDs.remove(oldest)
+            }
+        }
+        archiveCheckedTicketIDs.insert(id)
     }
 
     /// 一轮知识库同步与 AI 提炼：
     /// 1. 把新增/更新的知识卡写成干净的 `.md` 镜像文件；
     /// 2. 对 `needsRefine == true` 的已完成任务，异步调用 `ModelBackend` 生成高信噪比结构化总结并回写数据库 + 刷新 `.md`。
-    func knowledgePass() async {
+    func knowledgePass(force: Bool = false) async {
         guard let engine, !knowledgeBusy else { return }
+        if !force, !shouldRunKnowledgePass(engine: engine) {
+            return
+        }
         knowledgeBusy = true
         defer {
             knowledgeBusy = false
@@ -39,14 +77,19 @@ extension SuperagentRuntime {
         }
 
         // 1. 归档最近刚结束工单的终端尾部输出（防止之后 tmux 会话被关掉就看不到终端快照）
-        await archiveRecentlyEndedTickets(engine: engine)
+        let archiveDone = await archiveRecentlyEndedTickets(engine: engine)
 
         // 2. 同步未落盘或有更新的 Markdown 文件
         await syncPendingMarkdown(engine: engine)
 
-        // 2. 异步调用模型提炼待精炼条目（每次最多 3 条，避免占用过久）
+        // 3. 异步调用模型提炼待精炼条目（每次最多 3 条，避免占用过久）
         let pending = (try? engine.store.pendingRefineKnowledge(limit: 3)) ?? []
-        guard !pending.isEmpty else { return }
+        guard !pending.isEmpty else {
+            if archiveDone {
+                recordKnowledgeStoreStamp(engine: engine)
+            }
+            return
+        }
         knowledgeRefining = true
         let backend = modelBackend ?? ModelBackends.make(settings)
         var refinedAny = false
@@ -80,11 +123,28 @@ extension SuperagentRuntime {
             await syncPendingMarkdown(engine: engine)
             reload()
         }
+        let morePending = !((try? engine.store.pendingRefineKnowledge(limit: 1)) ?? []).isEmpty
+        if archiveDone, !morePending {
+            recordKnowledgeStoreStamp(engine: engine)
+        }
+    }
+
+    private struct KnowledgeReaderBox: @unchecked Sendable {
+        let engine: SuperagentEngine
     }
 
     private func syncPendingMarkdown(engine: SuperagentEngine) async {
+        knowledgeSyncQueryCount &+= 1
         let baseDir = knowledgeBaseDir
-        let currentViews = (try? engine.knowledgeViews(includeArchived: true, limit: 500)) ?? []
+        let currentViews: [KnowledgeView]
+        if let reader = readerEngine {
+            let box = KnowledgeReaderBox(engine: reader)
+            currentViews = await Task.detached(priority: .utility) {
+                (try? box.engine.knowledgeViews(includeArchived: true, limit: 500)) ?? []
+            }.value
+        } else {
+            currentViews = (try? engine.knowledgeViews(includeArchived: true, limit: 500)) ?? []
+        }
         let unsynced = currentViews.filter { v in
             let e = v.entry
             if e.archived { return !e.mdPath.isEmpty }
@@ -133,21 +193,36 @@ extension SuperagentRuntime {
         }.value
     }
 
-    private func archiveRecentlyEndedTickets(engine: SuperagentEngine) async {
+    @discardableResult
+    private func archiveRecentlyEndedTickets(engine: SuperagentEngine) async -> Bool {
         let ended = (try? engine.store.tickets(endedLimit: 25))?.filter { !$0.isOpen && !$0.session.isEmpty } ?? []
-        let unarchived = ended.filter { tk in
-            !role(for: tk).standing && ((try? engine.store.ticketArchive(tk.id)) == nil)
+        var unarchived: [Ticket] = []
+        for tk in ended {
+            guard !role(for: tk).standing, !archiveCheckedTicketIDs.contains(tk.id) else { continue }
+            if (try? engine.store.ticketArchive(tk.id)) != nil {
+                noteArchiveChecked(tk.id)
+                continue
+            }
+            unarchived.append(tk)
         }
-        guard !unarchived.isEmpty else { return }
+        guard !unarchived.isEmpty else { return true }
         let tmux = self.tmux
-        let snap = await Task.detached(priority: .utility) { tmux.snapshot() }.value ?? []
+        let snapTask = Task.detached(priority: .utility) { tmux.snapshot() }
+        guard let snap = await snapTask.value else {
+            return false
+        }
         for tk in unarchived {
-            guard let pane = snap.first(where: { $0.ticket == tk.id || $0.session == tk.session })?.pane else { continue }
+            guard let pane = snap.first(where: { $0.ticket == tk.id || $0.session == tk.session })?.pane else {
+                noteArchiveChecked(tk.id)
+                continue
+            }
             let captured = await Task.detached(priority: .utility) { tmux.capture(pane, lines: 180) }.value
             if !captured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try? engine.store.saveTicketArchive(tk.id, text: captured)
             }
+            noteArchiveChecked(tk.id)
         }
+        return true
     }
 
     func editItemSummary(_ taskID: Int64, ord: Int, summary: String) {

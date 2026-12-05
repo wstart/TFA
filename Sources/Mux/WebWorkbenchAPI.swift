@@ -67,7 +67,7 @@ final class WebWorkbenchAPI {
         switch (req.method, sub.count, sub.first ?? "") {
         // MARK: 全量快照
         case ("GET", 1, "snapshot"):
-            return await handleSnapshot()
+            return await handleSnapshot(req)
 
         // MARK: 任务与工单路由
         case ("GET", 2, "tasks"):
@@ -287,11 +287,25 @@ final class WebWorkbenchAPI {
 
     // MARK: - 全量快照
 
-    private func handleSnapshot() -> WebHTTPResponse {
+    private func handleSnapshot(_ req: WebHTTPRequest) -> WebHTTPResponse {
         guard let appModel else {
             return WebHTTPResponse.error("unavailable", "TFA 主应用未就绪", status: 503)
         }
         let sa = appModel.superagent
+        var workspaces: [String] = []
+        for p in WorkspaceStore.shared.projects {
+            if !p.path.isEmpty, !workspaces.contains(p.path) { workspaces.append(p.path) }
+        }
+        let sig = computeSnapshotSignature(sa: sa, workspaces: workspaces)
+        if let clientSig = req.query["sig"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !clientSig.isEmpty,
+           clientSig == sig {
+            return WebHTTPResponse.json([
+                "unchanged": true,
+                "signature": clientSig,
+            ])
+        }
+
         let machine = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let hasOnline = sa.org.registered || sa.tasks.contains { !($0.task.origin ?? "").isEmpty }
 
@@ -320,13 +334,8 @@ final class WebWorkbenchAPI {
                 "stages": w.stages.map { ["name": $0.name, "kind": $0.kind.rawValue] },
             ]
         }
-        var workspaces: [String] = []
-        for p in WorkspaceStore.shared.projects {
-            if !p.path.isEmpty, !workspaces.contains(p.path) { workspaces.append(p.path) }
-        }
         let tasksArr = sa.tasks.map { serializeTask($0, sa: sa) }
         let knowledgeArr = sa.knowledge.map { serializeKnowledge($0.entry) }
-        let sig = computeSnapshotSignature(sa: sa, workspaces: workspaces)
 
         return WebHTTPResponse.json([
             "signature": sig,
@@ -709,9 +718,21 @@ final class WebWorkbenchAPI {
         }
         let rawAllocs = obj["allocations"] as? [[String: Any]] ?? []
         let allocations: [SuperagentEngine.Allocation] = rawAllocs.compactMap { entry in
-            guard let ord = Self.intValue(entry["ord"]),
-                  let rawAssignee = Self.stringValue(entry["assignee"]) else { return nil }
-            return SuperagentEngine.Allocation(ord: ord, to: Assignee(raw: rawAssignee))
+            guard let ord = Self.intValue(entry["ord"]) else { return nil }
+            let parsedAssignee: Assignee
+            if entry["assignee"] is NSNull {
+                parsedAssignee = .unassigned
+            } else if let rawAssignee = Self.stringValue(entry["assignee"]) {
+                let trimmed = rawAssignee.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.lowercased() == "unassigned" || trimmed == "未定" {
+                    parsedAssignee = .unassigned
+                } else {
+                    parsedAssignee = Assignee(raw: trimmed)
+                }
+            } else {
+                return nil
+            }
+            return SuperagentEngine.Allocation(ord: ord, to: parsedAssignee)
         }
         guard !allocations.isEmpty else {
             return WebHTTPResponse.error("bad_request", "请至少指定一项分配方案", status: 400)
@@ -1267,6 +1288,7 @@ final class WebWorkbenchAPI {
         case .tasksCreated(let ids, let autoAssigned):
             response["kind"] = "tasks_created"
             response["task_ids"] = ids
+            response["task_id"] = ids.first ?? NSNull()
             response["auto_assigned"] = autoAssigned
         case .attachedTicket(let tid):
             response["kind"] = "attached_ticket"

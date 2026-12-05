@@ -14,26 +14,32 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
     let maxTurnsBeforeRotate: Int
     let turnTimeout: Double
     let fallbackOnFailure: Bool
+    let idleTimeout: TimeInterval
 
     private let stateLock = NSLock()
     private var session: DaemonSession?
     private var prewarmSystemPrompt: String?
     private var epoch: UInt64 = 0
     private var rewarmScheduled = false
+    private var idleTimer: DispatchWorkItem?
+    private var idleGeneration: UInt64 = 0
+    private var activeGateHolders: Int = 0
     private let gate = TurnGate()
 
     init(
         executableOverride: String? = nil,
         model: String = defaultFastModel,
-        maxTurnsBeforeRotate: Int = 10,
+        maxTurnsBeforeRotate: Int = 6,
         turnTimeout: Double = 45,
-        fallbackOnFailure: Bool = true
+        fallbackOnFailure: Bool = true,
+        idleTimeout: TimeInterval = 600
     ) {
         self.executableOverride = executableOverride
         self.model = model
         self.maxTurnsBeforeRotate = max(1, maxTurnsBeforeRotate)
         self.turnTimeout = turnTimeout
         self.fallbackOnFailure = fallbackOnFailure
+        self.idleTimeout = idleTimeout
     }
 
     deinit {
@@ -74,13 +80,17 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
 
     /// 关闭常驻守护进程并清理全部等待队列（App 退出 / `terminateAll()` 时调用，不触发自动重启）。
     func shutdown() {
-        let oldSession: DaemonSession? = stateLock.withLock {
+        let (oldSession, oldTimer): (DaemonSession?, DispatchWorkItem?) = stateLock.withLock {
             epoch &+= 1
+            idleGeneration &+= 1
+            let t = idleTimer
+            idleTimer = nil
             rewarmScheduled = false
             let s = session
             session = nil
-            return s
+            return (s, t)
         }
+        oldTimer?.cancel()
         gate.cancelAllWaiters()
         oldSession?.destroy(withError: CancellationError())
     }
@@ -92,10 +102,14 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
     ) async throws -> String {
         try Task.checkCancellation()
         try await gate.acquire(isUserWaiter: true)
+        beginGateWork()
 
         var shouldFallback = false
         do {
-            defer { gate.release() }
+            defer {
+                endGateWork()
+                gate.release()
+            }
             try Task.checkCancellation()
 
             let myEpoch = currentEpoch()
@@ -134,6 +148,9 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
                 )
                 guard !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw ModelBackendError("agy 没有返回内容")
+                }
+                if !system.isEmpty {
+                    activeSession.primedSystemHash = system.hashValue
                 }
 
                 let turnCount = activeSession.incrementUserTurnCount()
@@ -255,8 +272,10 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
             clearRewarmScheduled()
             return
         }
+        beginGateWork()
         defer {
             clearRewarmScheduled()
+            endGateWork()
             gate.release()
         }
 
@@ -289,7 +308,11 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
         } catch {
             return
         }
-        defer { gate.release() }
+        beginGateWork()
+        defer {
+            endGateWork()
+            gate.release()
+        }
 
         let currentState = snapshotState(expectedEpoch: expectedEpoch)
         guard currentState.valid, !Task.isCancelled else { return }
@@ -374,6 +397,144 @@ final class WarmAgyStreamDaemon: @unchecked Sendable {
             return nil
         }
         return SuperagentPrompts.agyFastRouterAgentName
+    }
+
+    private func beginGateWork() {
+        let oldTimer: DispatchWorkItem? = stateLock.withLock {
+            activeGateHolders += 1
+            idleGeneration &+= 1
+            let t = idleTimer
+            idleTimer = nil
+            return t
+        }
+        oldTimer?.cancel()
+    }
+
+    private func endGateWork() {
+        let scheduleInfo: (gen: UInt64, delay: TimeInterval)? = stateLock.withLock {
+            activeGateHolders = max(0, activeGateHolders - 1)
+            guard activeGateHolders == 0,
+                  idleTimeout > 0,
+                  let s = session,
+                  s.isUsable else {
+                return nil
+            }
+            idleGeneration &+= 1
+            idleTimer?.cancel()
+            idleTimer = nil
+            return (idleGeneration, idleTimeout)
+        }
+        guard let info = scheduleInfo else { return }
+        let weakSelf = DaemonWeakBox(self)
+        let item = DispatchWorkItem {
+            weakSelf.value?.reapIdleSessionIfNeeded(expectedGeneration: info.gen)
+        }
+        let installed: Bool = stateLock.withLock {
+            guard idleGeneration == info.gen, activeGateHolders == 0, session != nil else {
+                return false
+            }
+            idleTimer = item
+            return true
+        }
+        if installed {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + info.delay, execute: item)
+        } else {
+            item.cancel()
+        }
+    }
+
+    private func reapIdleSessionIfNeeded(expectedGeneration: UInt64) {
+        let sessionToDestroy: DaemonSession? = stateLock.withLock {
+            guard idleGeneration == expectedGeneration, activeGateHolders == 0 else {
+                return nil
+            }
+            idleTimer = nil
+            guard let s = session else { return nil }
+            session = nil
+            return s
+        }
+        guard let sessionToDestroy else { return }
+        sessionToDestroy.destroy(withError: nil)
+    }
+
+    /// NDJSON 单遍游标行切分缓冲器：避免每行 `removeSubrange(0...nl)` 导致 O(N^2) 搬移，并对无换行单行施加 2MB 硬上限防止 OOM。
+    struct LineBuffer: Sendable {
+        static let defaultMaxLineBytes = 2 * 1024 * 1024
+
+        let maxLineBytes: Int
+        private(set) var buffer = Data()
+        private(set) var discardingOversizedLine = false
+
+        init(maxLineBytes: Int = Self.defaultMaxLineBytes) {
+            self.maxLineBytes = max(1, maxLineBytes)
+        }
+
+        mutating func append(_ chunk: Data) -> [String] {
+            guard !chunk.isEmpty else { return [] }
+
+            if !discardingOversizedLine, buffer.count + chunk.count <= maxLineBytes {
+                buffer.append(chunk)
+                var extracted: [String] = []
+                var cursor = buffer.startIndex
+                while let nl = buffer[cursor...].firstIndex(of: 0x0A) {
+                    let lineSlice = buffer[cursor..<nl]
+                    var line = String(decoding: lineSlice, as: UTF8.self)
+                    if line.hasSuffix("\r") { line.removeLast() }
+                    extracted.append(line)
+                    cursor = buffer.index(after: nl)
+                }
+                if cursor > buffer.startIndex {
+                    buffer.removeSubrange(buffer.startIndex..<cursor)
+                }
+                return extracted
+            }
+
+            var extracted: [String] = []
+            var chunkCursor = chunk.startIndex
+            while let nl = chunk[chunkCursor...].firstIndex(of: 0x0A) {
+                let segment = chunk[chunkCursor..<nl]
+                if discardingOversizedLine {
+                    discardingOversizedLine = false
+                    buffer.removeAll(keepingCapacity: false)
+                } else if buffer.count + segment.count <= maxLineBytes {
+                    var line: String
+                    if buffer.isEmpty {
+                        line = String(decoding: segment, as: UTF8.self)
+                    } else {
+                        buffer.append(segment)
+                        line = String(decoding: buffer, as: UTF8.self)
+                        buffer.removeAll(keepingCapacity: false)
+                    }
+                    if line.hasSuffix("\r") { line.removeLast() }
+                    extracted.append(line)
+                } else {
+                    buffer.removeAll(keepingCapacity: false)
+                }
+                chunkCursor = chunk.index(after: nl)
+            }
+
+            let rem = chunk[chunkCursor...]
+            if !rem.isEmpty, !discardingOversizedLine {
+                if buffer.count + rem.count <= maxLineBytes {
+                    buffer.append(rem)
+                } else {
+                    buffer.removeAll(keepingCapacity: false)
+                    discardingOversizedLine = true
+                }
+            }
+            return extracted
+        }
+
+        mutating func flushEOF() -> String? {
+            defer {
+                buffer.removeAll(keepingCapacity: false)
+                discardingOversizedLine = false
+            }
+            guard !discardingOversizedLine, !buffer.isEmpty else { return nil }
+            var line = String(decoding: buffer, as: UTF8.self)
+            if line.hasSuffix("\r") { line.removeLast() }
+            return line.isEmpty ? nil : line
+        }
     }
 }
 
@@ -643,7 +804,7 @@ private final class DaemonSession: @unchecked Sendable {
     private var hashStorage: Int?
     private var userTurns = 0
     private var activeTurn: DaemonTurnContext?
-    private var stdoutBuffer = Data()
+    private var stdoutLineBuffer = WarmAgyStreamDaemon.LineBuffer()
     private var stderrBuffer = Data()
 
     private init(process: Process, stdinWrite: FileHandle, stdoutRead: FileHandle, stderrRead: FileHandle) {
@@ -849,16 +1010,7 @@ private final class DaemonSession: @unchecked Sendable {
     private func appendStdout(_ chunk: Data) {
         let lines: [String] = lock.withLock {
             guard !closed else { return [] }
-            stdoutBuffer.append(chunk)
-            var extracted: [String] = []
-            while let nl = stdoutBuffer.firstIndex(of: 0x0A) {
-                let lineData = stdoutBuffer.subdata(in: 0..<nl)
-                stdoutBuffer.removeSubrange(0...nl)
-                var line = String(decoding: lineData, as: UTF8.self)
-                if line.hasSuffix("\r") { line.removeLast() }
-                extracted.append(line)
-            }
-            return extracted
+            return stdoutLineBuffer.append(chunk)
         }
         for line in lines {
             processStdoutLine(line)
@@ -867,11 +1019,8 @@ private final class DaemonSession: @unchecked Sendable {
 
     private func handleStdoutEOF() {
         let trailing: String? = lock.withLock {
-            guard !closed, !stdoutBuffer.isEmpty else { return nil }
-            var line = String(decoding: stdoutBuffer, as: UTF8.self)
-            if line.hasSuffix("\r") { line.removeLast() }
-            stdoutBuffer.removeAll()
-            return line
+            guard !closed else { return nil }
+            return stdoutLineBuffer.flushEOF()
         }
         if let trailing, !trailing.isEmpty {
             processStdoutLine(trailing)

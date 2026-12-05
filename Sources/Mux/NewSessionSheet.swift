@@ -148,7 +148,16 @@ struct NewSessionSheet: View {
             }
             nameFocused = true
         }
-        .task { if launchKind == .axisClaude { await axis.refresh() } }
+        .task {
+            _ = await appModel.refreshLiveLocalSessions()
+            taken = appModel.takenLocalSessionNames()
+            if !nameEditedByUser, taken.contains(trimmed) {
+                let suggested = suggestedName(forFolder: folder)
+                lastAutoName = suggested
+                name = suggested
+            }
+            if launchKind == .axisClaude { await axis.refresh() }
+        }
     }
 
     /// axis-model state as a small status capsule (dot + text) — creatable either way: axis-claude

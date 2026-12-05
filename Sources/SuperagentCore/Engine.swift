@@ -41,12 +41,24 @@ public final class SuperagentEngine {
 
     public func view(_ t: Ticket) throws -> TicketView {
         let a = try store.latestAssignment(t.id)
-        let pending = try store.undelivered(t.id).count
+        let pending = try store.undeliveredCounts(ticketIDs: [t.id])[t.id] ?? 0
         return TicketView(ticket: t, stage: Self.stage(ticket: t, assignment: a, pendingInputs: pending), assignment: a, pendingInputs: pending)
     }
 
+    public func views(for tickets: [Ticket]) throws -> [TicketView] {
+        guard !tickets.isEmpty else { return [] }
+        let ids = tickets.map(\.id)
+        let assignments = try store.latestAssignments(ticketIDs: ids)
+        let counts = try store.undeliveredCounts(ticketIDs: ids)
+        return tickets.map { t in
+            let a = assignments[t.id]
+            let pending = counts[t.id] ?? 0
+            return TicketView(ticket: t, stage: Self.stage(ticket: t, assignment: a, pendingInputs: pending), assignment: a, pendingInputs: pending)
+        }
+    }
+
     public func views(endedLimit: Int = 30) throws -> [TicketView] {
-        try store.tickets(endedLimit: endedLimit).map(view)
+        try views(for: store.tickets(endedLimit: endedLimit))
     }
 
     public func view(_ id: Int64) throws -> TicketView {
@@ -55,8 +67,8 @@ public final class SuperagentEngine {
 
     /// 正在占用执行槽位的工单数（工作中、未排队）。
     public func busyCount(excluding id: Int64? = nil) throws -> Int {
-        try store.tickets(endedLimit: 0).filter { $0.id != id }.map(view)
-            .filter { $0.stage == .working(queued: false) }.count
+        let open = try store.tickets(endedLimit: 0).filter { $0.id != id }
+        return try views(for: open).filter { $0.stage == .working(queued: false) }.count
     }
 
     // MARK: - 主管（Router）命令

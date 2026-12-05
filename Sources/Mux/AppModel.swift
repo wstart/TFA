@@ -366,6 +366,9 @@ final class AppModel {
         guard connections.isEmpty else { return }
         Task { @MainActor in
             let existing = await Task.detached(priority: .userInitiated) { TmuxServer.listLocalSessions() }.value
+            let existingSet = Set(existing)
+            self.activity.seedLiveSessions(existingSet)
+            self.superagent.seedLiveLocalSessions(existingSet)
             guard self.connections.isEmpty else { return } // user may have created one while we waited
             for name in existing {
                 self.openLocal(sessionName: name, attachOnly: true, connect: false)
@@ -437,7 +440,10 @@ final class AppModel {
     /// uses it to reject a duplicate name before creating.
     func takenLocalSessionNames() -> Set<String> {
         var taken = Set(connections.map { $0.controller.connection.sessionName })
-        taken.formUnion(TmuxServer.listLocalSessions())
+        taken.formUnion(activity.liveSessions)
+        taken.formUnion(superagent.liveLocalSessions)
+        if let router = superagent.routerSession { taken.insert(router) }
+        taken.formUnion(superagent.agentSessions)
         return taken
     }
 
@@ -873,6 +879,8 @@ final class AppModel {
     /// Async (it runs `capture-pane` per terminal); driven by the heartbeat every ~10 min. Upsert-only,
     /// so dormant/restored rows we haven't reconnected to are preserved.
     private func snapshotSessions() async {
+        var records: [SessionRecord] = []
+        var metas: [(tfaID: String, name: String, cwd: String, command: String, isAI: Bool)] = []
         for conn in connections where conn.host == nil && conn.state.connected {
             if isRouterConnection(conn) { continue }
             guard let pane = conn.primaryPane?.id else { continue }
@@ -882,13 +890,15 @@ final class AppModel {
             let text = await conn.controller.capturePaneText(pane, historyLines: 3000)
             if text.isEmpty {
                 // Transient capture failure → keep the previously saved scrollback, refresh metadata.
-                sessionStore.upsertMeta(tfaID: conn.stableID, name: name, cwd: cwd, command: conn.subtitle, isAI: ai)
+                metas.append((tfaID: conn.stableID, name: name, cwd: cwd, command: conn.subtitle, isAI: ai))
             } else {
-                sessionStore.upsert(SessionRecord(
+                records.append(SessionRecord(
                     tfaID: conn.stableID, name: name, cwd: cwd, command: conn.subtitle,
                     isAI: ai, scrollback: text, updatedAt: 0))
             }
         }
+        if !records.isEmpty { sessionStore.upsertBatch(records) }
+        if !metas.isEmpty { sessionStore.upsertMetaBatch(metas) }
     }
 
     /// Full snapshot on graceful quit (scrollback included), bounded by a ~2.5s deadline so quitting
@@ -908,13 +918,15 @@ final class AppModel {
     /// Best-effort SYNCHRONOUS metadata snapshot for clean quit (⌘Q / SIGTERM) — no async capture
     /// (the exit path can't await), but it freshens cwd/command and keeps the last scrollback row.
     private func snapshotMetadataNow() {
+        var metas: [(tfaID: String, name: String, cwd: String, command: String, isAI: Bool)] = []
         for conn in connections where conn.host == nil && conn.state.connected {
             if isRouterConnection(conn) { continue }
-            sessionStore.upsertMeta(
+            metas.append((
                 tfaID: conn.stableID, name: conn.controller.connection.sessionName,
                 cwd: conn.currentPath ?? "", command: conn.subtitle,
-                isAI: isAITerminal(command: conn.subtitle, cwd: conn.currentPath))
+                isAI: isAITerminal(command: conn.subtitle, cwd: conn.currentPath)))
         }
+        if !metas.isEmpty { sessionStore.upsertMetaBatch(metas) }
     }
 
     /// On launch, recreate local sessions the live tmux server no longer has (lost to a reboot /
@@ -988,13 +1000,15 @@ final class AppModel {
         let rows = await Task.detached(priority: .utility) { TmuxServer.localPaneMetadata() }.value
         guard !rows.isEmpty else { return }
         let byName = Dictionary(rows.map { ($0.session, $0) }, uniquingKeysWith: { a, _ in a })
+        var metas: [(tfaID: String, name: String, cwd: String, command: String, isAI: Bool)] = []
         for conn in connections where conn.host == nil && !conn.isEnded && !conn.stableID.isEmpty {
             if isRouterConnection(conn) { continue }
             let name = conn.controller.connection.sessionName
             guard let m = byName[name] else { continue }
-            sessionStore.upsertMeta(tfaID: conn.stableID, name: name, cwd: m.path, command: m.command,
-                                    isAI: isAITerminal(command: m.command, cwd: nil))
+            metas.append((tfaID: conn.stableID, name: name, cwd: m.path, command: m.command,
+                          isAI: isAITerminal(command: m.command, cwd: nil)))
         }
+        if !metas.isEmpty { sessionStore.upsertMetaBatch(metas) }
     }
 
     /// Switching to a tool pane (Lab / Skills / CLAUDE.md): no terminal is on screen, so stop flagging

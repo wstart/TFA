@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import notify
 import Observation
@@ -37,6 +38,8 @@ final class SuperagentRuntime {
     private(set) var roles: [Role] = Role.builtins
     /// 常驻角色的终端（会话名）：侧栏把它们归进「角色」分组。
     private(set) var agentSessions: Set<String> = []
+    /// 最近一次后台快照看到的全部本地存活 tmux 会话名（供主线程视图 O(1) 纯内存判活，绝不在 `View.body` 里 fork 子进程）。
+    private(set) var liveLocalSessions: Set<String> = []
     /// 「主管」终端的 tmux 会话名（没开 = nil）。
     var routerSession: String?
     /// 主管终端此刻是否正在思考 / 执行中（窗格活跃、`agy` 显示 `esc to cancel` 或正在送入指令）。
@@ -134,11 +137,16 @@ final class SuperagentRuntime {
     @ObservationIgnored private var routerTypedAt = Date.distantPast
     @ObservationIgnored private var routerOpening: Task<String?, Never>?
     @ObservationIgnored private var lastVersion: Int64 = -1
+    @ObservationIgnored private var lastReaderVersion: Int64 = -1
     @ObservationIgnored private var passCount = 0
     /// 后台读视图用的第二个连接（WAL：只看到已提交的状态）；打不开就退回主连接（FULLMUTEX，跨线程也安全）。
     @ObservationIgnored private var reader: SuperagentEngine?
     /// 每次同步刷新 +1：后台快照回来时发现序号变了（界面操作已经同步刷新过）就丢弃，不用旧数据盖掉新的。
-    @ObservationIgnored private var reloadSeq = 0
+    @ObservationIgnored private(set) var reloadSeq = 0
+    /// 诊断与单测计数：统计 `reloadInBackground()` 实际触发全量快照读取的次数。
+    @ObservationIgnored private(set) var backgroundReloadCount = 0
+
+    var readerEngine: SuperagentEngine? { reader }
 
     init() {}
 
@@ -155,7 +163,7 @@ final class SuperagentRuntime {
             return
         }
         migrateTasks()
-        _ = try? engine?.backfillItemSummaries()
+        _ = try? engine?.backfillItemSummariesIfNeeded()
         reader = (try? SuperagentStore(url: engine!.store.url)).map { SuperagentEngine(store: $0) }
         reload()
         if installTools { installSupport() }
@@ -173,7 +181,21 @@ final class SuperagentRuntime {
         startWatchdog()
         startKnowledgeWorker()
         startOrgSync()
-        if installTools { prewarmInputPipelineIfNeeded() }
+        if installTools {
+            prewarmInputPipelineIfNeeded()
+            schedulePeriodicMaintenance()
+        }
+    }
+
+    private func schedulePeriodicMaintenance() {
+        let storeBox = engine.map(EngineBox.init)
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled, let store = storeBox?.engine.store else { return }
+            let openIDs = Set(((try? store.tickets(endedLimit: 0)) ?? []).map(\.id))
+            _ = InputPipeStore.pruneStaleFiles(activeTicketIDs: openIDs)
+            _ = try? store.pruneHistoricalData()
+        }
     }
 
     func stopLoop() {
@@ -300,13 +322,17 @@ final class SuperagentRuntime {
     func retry(_ id: Int64, force: Bool = true) {
         let task = task(ofTicket: id)?.id
         agyIdleSince[id] = nil
+        archiveCheckedTicketIDs.remove(id)
         if act(task: task, { try $0.retry(id, force: force) }), let task { noteEcho(task, "已重试 · 工单 #\(id)") }
     }
     /// 任务级一键重试：断网、卡住或工单中断时一键恢复该任务名下的执行工单。
     func retryTask(_ id: Int64) {
         var ids: [Int64] = []
         if act(task: id, { ids = try $0.retryTask(id) }) {
-            for tid in ids { agyIdleSince[tid] = nil }
+            for tid in ids {
+                agyIdleSince[tid] = nil
+                archiveCheckedTicketIDs.remove(tid)
+            }
             let suffix = ids.isEmpty ? "" : " · 工单 " + ids.map { "#\($0)" }.joined(separator: "、")
             noteEcho(id, "已重试\(suffix)")
         }
@@ -361,6 +387,7 @@ final class SuperagentRuntime {
             }.value
             if !killed.isEmpty {
                 agentSessions.subtract(killed)
+                liveLocalSessions.subtract(killed)
             }
             kick()
         }
@@ -560,6 +587,7 @@ final class SuperagentRuntime {
                 }
             }
             if routerSession != name { routerSession = name }
+            noteSessionAlive(name)
             onSessionCreated?(name, true)
             return name
         case .failure(let e):
@@ -594,7 +622,11 @@ final class SuperagentRuntime {
             switch remade {
             case .success(let name):
                 self.routerTypedAt = Date()
+                if let prev = self.routerSession, prev != name {
+                    self.noteSessionEnded(prev)
+                }
                 self.routerSession = name
+                self.noteSessionAlive(name)
                 self.onSessionCreated?(name, true)
                 return name
             case .failure(let e):
@@ -607,6 +639,20 @@ final class SuperagentRuntime {
         routerOpening = task
         defer { routerOpening = nil }
         return await task.value
+    }
+
+    func seedLiveLocalSessions(_ names: Set<String>) {
+        if names != liveLocalSessions { liveLocalSessions = names }
+    }
+
+    func noteSessionAlive(_ name: String) {
+        guard !name.isEmpty, !liveLocalSessions.contains(name) else { return }
+        liveLocalSessions.insert(name)
+    }
+
+    func noteSessionEnded(_ name: String) {
+        guard liveLocalSessions.contains(name) else { return }
+        liveLocalSessions.remove(name)
     }
 
     func setRouterBusyState(_ busy: Bool, line: String? = nil) {
@@ -637,8 +683,9 @@ final class SuperagentRuntime {
         setRouterBusyState(false, line: "已停止生成 · 可继续追问或转为清单任务")
     }
 
-    /// 后台静默预热常驻极速流式守护进程（消除首次发话的 CLI 启动与 Prompt 缓存冷启动开销）。
-    func prewarmInputPipelineIfNeeded() {
+    /// 后台静默预热常驻极速流式守护进程（仅当输入速度档位为 `.fastAgy` 默认极速档时预热，避免非极速档无谓拉起子进程）。
+    func prewarmInputPipelineIfNeeded(defaults: UserDefaults = .standard) {
+        guard InputSpeedProfile.current(in: defaults) == .fastAgy else { return }
         performPrewarmInputPipeline()
     }
 
@@ -944,6 +991,9 @@ final class SuperagentRuntime {
             if routerActivityLine != line { routerActivityLine = line }
             return
         }
+        if !sendingToRouter, !routerBusy, let app = NSApp, !app.occlusionState.contains(.visible) {
+            return
+        }
         let tmux = self.tmux
         let now = clock()
         let isAgy = pane.matches(codingAgent: .antigravity)
@@ -1103,20 +1153,27 @@ final class SuperagentRuntime {
     private func passOnce() async {
         guard let engine else { return }
         let store = engine.store
-        _ = try? engine.fireSchedules(at: Date(timeIntervalSince1970: clock()))
-        _ = try? engine.expireCandidates()
+        let fired = !((try? engine.fireSchedules(at: Date(timeIntervalSince1970: clock()))) ?? []).isEmpty
+        let expired = ((try? engine.expireCandidates()) ?? 0) > 0
+        var didMutate = fired || expired
         let open = (try? store.tickets(endedLimit: 0)) ?? []
         let due = (try? store.dueEffects(now: clock())) ?? []
         passCount &+= 1
-        // 没有打开的工单、没有到期的副作用且主管未启动：一次 SQLite 查询就结束，不 fork tmux（偶尔查一下主管终端还在不在）。
-        guard !open.isEmpty || !due.isEmpty || routerSession != nil || passCount % 15 == 1 else {
-            if !sendingToRouter, routerBusy { routerBusy = false }
-            await reloadIfChanged()
+        let shouldCheckRouter = routerSession != nil && (sendingToRouter || routerBusy || passCount % 5 == 1)
+        // 没有打开的工单、没有到期的副作用且无需轮询主管：一次轻量检查就结束，不 fork tmux（空闲主管每 ~10s 查一次，完全空闲每 ~30s 兜底查一次）。
+        guard !open.isEmpty || !due.isEmpty || shouldCheckRouter || passCount % 15 == 1 else {
+            if routerSession == nil, !sendingToRouter, routerBusy { routerBusy = false }
+            if didMutate {
+                await reloadInBackground()
+            } else {
+                await reloadIfChanged()
+            }
             return
         }
         let tmux = self.tmux
         let snap = await Task.detached(priority: .utility) { tmux.snapshot() }.value
         if let snap {
+            seedLiveLocalSessions(Set(snap.map(\.session)))
             let routerPane = snap.first(where: \.isRouter)
             let router = routerPane?.session
             if router != routerSession { routerSession = router }
@@ -1124,7 +1181,9 @@ final class SuperagentRuntime {
             if agents != agentSessions { agentSessions = agents }
             await updateRouterActivity(pane: routerPane)
         }
-        await reconcile(open: open, snap: snap)
+        if await reconcile(open: open, snap: snap) {
+            didMutate = true
+        }
         // 先通知 / 中断 / 转达 / 送达，最后才启动新的（唤醒优先于新建）。
         let order: [EffectKind] = [.notify, .stop, .relay, .deliver, .launch]
         let ready = ((try? store.dueEffects(now: clock())) ?? []).sorted {
@@ -1132,6 +1191,7 @@ final class SuperagentRuntime {
         }
         var spawnedMore = false
         for e in ready {
+            didMutate = true
             let outcome = await perform(e, snap: snap)
             switch outcome {
             case .done:
@@ -1145,13 +1205,19 @@ final class SuperagentRuntime {
         if spawnedMore, !((try? store.dueEffects(now: clock())) ?? []).isEmpty {
             again = true
         }
-        await reloadInBackground()
+        if didMutate {
+            await reloadInBackground()
+        } else {
+            await reloadIfChanged()
+        }
     }
 
     /// 与 tmux 对账：会话没了 → sessionLost；agent 退出 → agentExited；停下没回报 → workerIdle。
-    /// 都要连续两轮看到才算（避开启动瞬间和一次性的查询失败）。
-    private func reconcile(open: [Ticket], snap: [SuperagentPane]?) async {
-        guard let engine, let snap else { return }
+    /// 都要连续两轮看到才算（避开启动瞬间和一次性的查询失败）。返回是否产生了写库变更。
+    @discardableResult
+    private func reconcile(open: [Ticket], snap: [SuperagentPane]?) async -> Bool {
+        guard let engine, let snap else { return false }
+        var mutated = false
         let now = clock()
         let launching = Set(((try? engine.store.effects()) ?? []).filter { $0.kind == .launch }.compactMap { Int64($0.key) })
         for t in open {
@@ -1161,7 +1227,12 @@ final class SuperagentRuntime {
             }
             guard let pane = pane(for: t, in: snap) else {
                 lostPasses[t.id, default: 0] += 1
-                if lostPasses[t.id]! >= 2 { lostPasses[t.id] = nil; agyIdleSince[t.id] = nil; try? engine.sessionLost(t.id) }
+                if lostPasses[t.id]! >= 2 {
+                    lostPasses[t.id] = nil
+                    agyIdleSince[t.id] = nil
+                    try? engine.sessionLost(t.id)
+                    mutated = true
+                }
                 continue
             }
             lostPasses[t.id] = nil
@@ -1172,6 +1243,7 @@ final class SuperagentRuntime {
                     agyIdleSince[t.id] = nil
                     let tail = await tailOf(pane.pane)
                     try? engine.agentExited(t.id, lastOutput: tail)
+                    mutated = true
                 }
                 continue
             }
@@ -1195,6 +1267,7 @@ final class SuperagentRuntime {
                     agyIdleSince[t.id] = nil
                     let tail = await tailOf(pane.pane)
                     try? engine.workerIdle(t.id, lastOutput: tail)
+                    mutated = true
                 }
                 continue
             }
@@ -1202,8 +1275,10 @@ final class SuperagentRuntime {
             if quiet >= settings.idleSeconds, sinceTurn >= settings.idleSeconds {
                 let tail = await tailOf(pane.pane)
                 try? engine.workerIdle(t.id, lastOutput: tail)
+                mutated = true
             }
         }
+        return mutated
     }
 
     private func tailOf(_ target: String) async -> String {
@@ -1649,7 +1724,7 @@ final class SuperagentRuntime {
         s.settings = (try? store.settings()) ?? Settings()
         s.rules = (try? store.rules()) ?? []
         s.mode = (try? store.acceptMode()) ?? .observe
-        s.policyVersion = (try? store.policyVersion()) ?? ""
+        s.policyVersion = SuperagentStore.computePolicyVersion(rules: s.rules, mode: s.mode)
         s.schedules = (try? store.schedules()) ?? []
         s.roles = (try? store.roles()) ?? Role.builtins
         s.tasks = (try? engine.taskViews()) ?? []
@@ -1689,6 +1764,7 @@ final class SuperagentRuntime {
         guard let engine else { return }
         reloadSeq &+= 1
         lastVersion = engine.store.dataVersion
+        lastReaderVersion = reader?.store.dataVersion ?? -1
         apply(Self.snapshot(engine))
     }
 
@@ -1697,16 +1773,24 @@ final class SuperagentRuntime {
         guard let engine else { return }
         // 第二个连接打不开：在主线程同步读（主连接不是线程安全的，不能拿到后台线程）。
         guard let reader else { reload(); return }
+        backgroundReloadCount &+= 1
         let seq = reloadSeq
-        lastVersion = engine.store.dataVersion
+        let engVer = engine.store.dataVersion
         let box = EngineBox(engine: reader)
-        let snap = await Task.detached(priority: .utility) { Self.snapshot(box.engine) }.value
+        let (snap, rdrVer) = await Task.detached(priority: .utility) {
+            let v = box.engine.store.dataVersion
+            return (Self.snapshot(box.engine), v)
+        }.value
         guard seq == reloadSeq else { return }
+        lastVersion = engVer
+        lastReaderVersion = rdrVer
         apply(snap)
     }
 
     private func reloadIfChanged() async {
-        guard let engine, engine.store.dataVersion != lastVersion else { return }
+        guard let engine else { return }
+        let readerChanged = reader.map { $0.store.dataVersion != lastReaderVersion } ?? false
+        guard engine.store.dataVersion != lastVersion || readerChanged else { return }
         await reloadInBackground()
     }
 
@@ -1863,6 +1947,11 @@ final class SuperagentRuntime {
     @ObservationIgnored var knowledgeLoop: Task<Void, Never>?
     @ObservationIgnored var knowledgeBusy = false
     @ObservationIgnored var mdSyncedStamp: [Int64: Double] = [:]
+    @ObservationIgnored var archiveCheckedTicketIDs: Set<Int64> = []
+    @ObservationIgnored var lastKnowledgeVersion: Int64 = -1
+    @ObservationIgnored var lastKnowledgeReaderVersion: Int64 = -1
+    @ObservationIgnored var lastKnowledgeReloadSeq: Int = -1
+    @ObservationIgnored var knowledgeSyncQueryCount = 0
 
     /// Pass 之外独立定时：模型调用慢（几秒到一分钟），不能拖住每 2 秒一次的 Pass。
     private func startWatchdog() {
@@ -1919,5 +2008,18 @@ final class SuperagentRuntime {
         org.openTickets = { [weak self] in self?.openTickets.count ?? 0 }
         org.onChanged = { [weak self] in self?.reload(); self?.kick() }
         org.start()
+    }
+}
+
+extension InputSpeedProfile {
+    static let defaultsKey = "inputPipeSpeedProfile"
+
+    static var current: InputSpeedProfile {
+        current(in: .standard)
+    }
+
+    static func current(in defaults: UserDefaults) -> InputSpeedProfile {
+        let raw = defaults.string(forKey: defaultsKey) ?? ""
+        return InputComposerContextBuilder.resolveSpeedProfile(raw)
     }
 }

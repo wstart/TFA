@@ -213,6 +213,27 @@ struct NextStep: Equatable {
         }
         return nil
     }
+
+    /// 判断横幅内嵌快捷回复条是否仍应保持展开：任务关闭、工单结束或该工单不再需要此类反馈时自动收起。
+    static func shouldKeepInlineReply(
+        _ target: TicketFeedbackRequest?,
+        requiresNeedsYou: Bool = true,
+        in view: TaskView,
+        stepTicketID: Int64? = nil
+    ) -> Bool {
+        guard view.task.isOpen, let target, let tv = view.ticket(target.ticketID), tv.ticket.isOpen else {
+            return false
+        }
+        if requiresNeedsYou {
+            guard let need = tv.stage.needsPerson else { return false }
+            switch target.kind {
+            case .answer: return need == .answer
+            case .add: return need == .blocked || need == .stalled || need == .failed || need == .delivery
+            case .reject: return need == .review
+            }
+        }
+        return stepTicketID == target.ticketID || tv.stage.needsPerson != nil
+    }
 }
 
 // MARK: - 横幅
@@ -227,6 +248,24 @@ struct NextStepBanner: View {
     @State private var chosenDirectory: String?
     /// 正文是否展开完整内容。
     @State private var bodyExpanded = false
+    /// 横幅底部内嵌快捷回复目标（回答 / 补充）。
+    @State private var inlineReplyTarget: TicketFeedbackRequest?
+    @State private var inlineReplyText: String = ""
+    @State private var inlineReplyError: String?
+    @State private var inlineReplyRequiresNeedsYou = true
+    @FocusState private var inlineReplyFocused: Bool
+
+    init(
+        view: TaskView,
+        assign: @escaping () -> Void,
+        initialInlineReply: TicketFeedbackRequest? = nil,
+        initialInlineReplyText: String = ""
+    ) {
+        self.view = view
+        self.assign = assign
+        _inlineReplyTarget = State(initialValue: initialInlineReply)
+        _inlineReplyText = State(initialValue: initialInlineReplyText)
+    }
 
     var body: some View {
         let sa = appModel.superagent
@@ -248,6 +287,21 @@ struct NextStepBanner: View {
         .onChange(of: view.id) { _, _ in
             chosenDirectory = nil
             bodyExpanded = false
+            inlineReplyFocused = false
+            inlineReplyTarget = nil
+            inlineReplyText = ""
+            inlineReplyError = nil
+        }
+        .onChange(of: view) { _, updated in
+            if inlineReplyTarget != nil,
+               !NextStep.shouldKeepInlineReply(
+                   inlineReplyTarget,
+                   requiresNeedsYou: inlineReplyRequiresNeedsYou,
+                   in: updated,
+                   stepTicketID: step.ticket
+               ) {
+                closeInlineReply()
+            }
         }
         .onChange(of: step.body) { _, _ in
             bodyExpanded = false
@@ -260,29 +314,35 @@ struct NextStepBanner: View {
         let bodyInfo = NextStep.previewBody(step.body)
         let isExpanded = bodyExpanded && bodyInfo.canExpand
         let relevantTicketID = NextStep.relevantTicketID(step, in: view)
-        return Group {
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 14) {
-                    words(step, preview: bodyInfo.preview, canExpand: bodyInfo.canExpand, isExpanded: true, relevantTicketID: relevantTicketID)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack {
-                        Spacer(minLength: 0)
-                        actions(step)
-                    }
-                }
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 20) {
-                        words(step, preview: bodyInfo.preview, canExpand: bodyInfo.canExpand, isExpanded: false, relevantTicketID: relevantTicketID)
-                            .frame(minWidth: 320, alignment: .leading)
-                        Spacer(minLength: 0)
-                        actions(step).fixedSize()
-                    }
+        return VStack(alignment: .leading, spacing: 12) {
+            Group {
+                if isExpanded {
                     VStack(alignment: .leading, spacing: 14) {
-                        words(step, preview: bodyInfo.preview, canExpand: bodyInfo.canExpand, isExpanded: false, relevantTicketID: relevantTicketID)
-                        actions(step)
+                        words(step, preview: bodyInfo.preview, canExpand: bodyInfo.canExpand, isExpanded: true, relevantTicketID: relevantTicketID)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Spacer(minLength: 0)
+                            actions(step)
+                        }
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 20) {
+                            words(step, preview: bodyInfo.preview, canExpand: bodyInfo.canExpand, isExpanded: false, relevantTicketID: relevantTicketID)
+                                .frame(minWidth: 320, alignment: .leading)
+                            Spacer(minLength: 0)
+                            actions(step).fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 14) {
+                            words(step, preview: bodyInfo.preview, canExpand: bodyInfo.canExpand, isExpanded: false, relevantTicketID: relevantTicketID)
+                            actions(step)
+                        }
                     }
                 }
+            }
+            if let req = inlineReplyTarget {
+                inlineReplyBar(req, onDark: true)
+                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
             }
         }
         .padding(.vertical, 16)
@@ -290,6 +350,9 @@ struct NextStepBanner: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.lg).fill(BannerInk.cardFill))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.lg).stroke(step.tone == .needsYou ? BannerInk.needsYouStroke : BannerInk.cardStroke, lineWidth: 1))
+        .onExitCommand {
+            if inlineReplyTarget != nil { closeInlineReply() }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("下一步：\(step.title)")
     }
@@ -391,6 +454,7 @@ struct NextStepBanner: View {
     }
 
     @ViewBuilder private func actions(_ step: NextStep) -> some View {
+        let sa = appModel.superagent
         HStack(spacing: 10) {
             if let q = step.quick {
                 if q.needsDirectory { directoryButton(q) }
@@ -404,8 +468,138 @@ struct NextStepBanner: View {
                 Button("谁来做…", action: assign).buttonStyle(BannerButtonStyle(kind: .ghost))
             } else if view.needsYou.isEmpty {
                 Button("谁来做…", action: assign).buttonStyle(BannerButtonStyle(kind: .prominent))
+            } else if view.needsYou.first == .answer, let t = view.ticket(needing: .answer) {
+                Button("重试") { sa.retry(t.id) }
+                    .buttonStyle(BannerButtonStyle(kind: .outline))
+                    .help("若因断网或状态过时，重新让工单 #\(t.id) 检查并继续")
+                Button("回答…") {
+                    toggleInlineReply(TicketFeedbackRequest(ticketID: t.id, kind: .answer), requiresNeedsYou: true)
+                }
+                .buttonStyle(BannerButtonStyle(kind: .prominent))
+            } else if let need = view.needsYou.first,
+                      [.blocked, .stalled, .failed, .delivery].contains(need),
+                      !(need == .blocked && (!view.syncConflicts.isEmpty || view.handbackNeed != nil)),
+                      let t = view.ticket(needing: need) {
+                if need == .failed || need == .delivery {
+                    Button("补充…") {
+                        toggleInlineReply(TicketFeedbackRequest(ticketID: t.id, kind: .add), requiresNeedsYou: true)
+                    }
+                    .buttonStyle(BannerButtonStyle(kind: .outline))
+                    Button("重试") { sa.retry(t.id) }
+                        .buttonStyle(BannerButtonStyle(kind: .prominent))
+                } else {
+                    Button("重试") { sa.retry(t.id) }
+                        .buttonStyle(BannerButtonStyle(kind: .outline))
+                    Button("补充…") {
+                        toggleInlineReply(TicketFeedbackRequest(ticketID: t.id, kind: .add), requiresNeedsYou: true)
+                    }
+                    .buttonStyle(BannerButtonStyle(kind: .prominent))
+                }
             } else {
                 TaskNeedActions(view: view, assign: assign).environment(\.needActionsOnDark, true)
+            }
+        }
+    }
+
+    private func toggleInlineReply(_ req: TicketFeedbackRequest, requiresNeedsYou: Bool) {
+        if inlineReplyTarget == req {
+            closeInlineReply()
+        } else {
+            inlineReplyError = nil
+            inlineReplyRequiresNeedsYou = requiresNeedsYou
+            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                inlineReplyTarget = req
+            }
+            DispatchQueue.main.async {
+                inlineReplyFocused = true
+            }
+        }
+    }
+
+    private func closeInlineReply() {
+        inlineReplyFocused = false
+        inlineReplyError = nil
+        inlineReplyText = ""
+        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+            inlineReplyTarget = nil
+        }
+    }
+
+    private func submitInlineReply(_ req: TicketFeedbackRequest) {
+        let trimmed = inlineReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let sa = appModel.superagent
+        if let err = attempt(sa, { sa.feedback(req.ticketID, trimmed) }) {
+            inlineReplyError = err
+            return
+        }
+        inlineReplyFocused = false
+        inlineReplyError = nil
+        inlineReplyText = ""
+        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+            inlineReplyTarget = nil
+        }
+    }
+
+    private func openMultilineSheet(_ req: TicketFeedbackRequest) {
+        inlineReplyFocused = false
+        inlineReplyError = nil
+        inlineReplyText = ""
+        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+            inlineReplyTarget = nil
+        }
+        appModel.ticketFeedback = req
+    }
+
+    @ViewBuilder private func inlineReplyBar(_ req: TicketFeedbackRequest, onDark: Bool) -> some View {
+        let trimmedEmpty = inlineReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(alignment: .leading, spacing: 8) {
+            Rectangle()
+                .fill(onDark ? BannerInk.cardStroke : Theme.border)
+                .frame(height: 1)
+            HStack(spacing: 8) {
+                TextField("直接输入一句回复，回车立即送达…", text: $inlineReplyText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textPrimary)
+                    .focused($inlineReplyFocused)
+                    .onSubmit { submitInlineReply(req) }
+                    .onExitCommand { closeInlineReply() }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                            .stroke(onDark ? BannerInk.outline : Theme.border, lineWidth: 1)
+                    )
+                    .accessibilityLabel("\(req.kind.title)工单 #\(req.ticketID)")
+
+                if onDark {
+                    Button("多行弹窗…") { openMultilineSheet(req) }
+                        .buttonStyle(BannerButtonStyle(kind: .ghost))
+                        .help("打开多行输入弹窗编辑完整内容")
+                    Button("取消") { closeInlineReply() }
+                        .buttonStyle(BannerButtonStyle(kind: .ghost))
+                    Button("发送") { submitInlineReply(req) }
+                        .buttonStyle(BannerButtonStyle(kind: .prominent))
+                        .disabled(trimmedEmpty)
+                } else {
+                    Button("多行弹窗…") { openMultilineSheet(req) }
+                        .buttonStyle(BannerButtonStyle(kind: .text))
+                        .help("打开多行输入弹窗编辑完整内容")
+                    Button("取消") { closeInlineReply() }
+                        .buttonStyle(BannerButtonStyle(kind: .text))
+                    Button("发送") { submitInlineReply(req) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(trimmedEmpty)
+                }
+            }
+            if let err = inlineReplyError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(Theme.Status.error)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -451,77 +645,88 @@ struct NextStepBanner: View {
     private func quiet(_ step: NextStep) -> some View {
         let canExpandQuiet = !step.body.isEmpty && (step.body.count > 70 || step.body.contains("\n"))
         let isExpanded = bodyExpanded && canExpandQuiet
-        return HStack(alignment: isExpanded ? .top : .center, spacing: 12) {
-            Circle().fill(Theme.Status.positive).frame(width: 7, height: 7)
-                .padding(.top, isExpanded ? 5 : 0)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: isExpanded ? 5 : 2) {
-                Text(step.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textPrimary)
-                    .lineLimit(isExpanded ? nil : 1).textSelection(.enabled)
-                if !step.body.isEmpty {
-                    if isExpanded {
-                        PaperMarkdownView(
-                            text: step.body,
-                            style: .compact,
-                            foregroundOverride: Theme.textSecondary
-                        )
-                    } else if !canExpandQuiet && PaperMarkdownParser.containsMarkdownSyntax(step.body) {
-                        PaperMarkdownView(
-                            text: step.body,
-                            style: .compact,
-                            foregroundOverride: Theme.textTertiary
-                        )
-                    } else {
-                        Text(MarkdownPlainText.strip(step.body))
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textTertiary)
-                            .lineLimit(1)
-                            .help(step.body)
-                    }
-                    if canExpandQuiet {
-                        Button {
-                            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) { bodyExpanded.toggle() }
-                        } label: {
-                            Text(isExpanded ? "收起 ▴" : "展开完整内容 ▾")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Theme.textSecondary)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isExpanded ? "收起内容" : "展开完整内容")
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-            HStack(spacing: 10) {
-                if let id = step.ticket {
-                    Button("打开终端") { appModel.goToTicket(id) }.buttonStyle(BannerButtonStyle(kind: .text))
-                    Button("补充…") { appModel.ticketFeedback = TicketFeedbackRequest(ticketID: id, kind: .add) }
-                        .buttonStyle(BannerButtonStyle(kind: .text))
-                }
-                if view.canRetry {
-                    Button {
-                        if let id = step.ticket {
-                            appModel.superagent.retry(id)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: isExpanded ? .top : .center, spacing: 12) {
+                Circle().fill(Theme.Status.positive).frame(width: 7, height: 7)
+                    .padding(.top, isExpanded ? 5 : 0)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: isExpanded ? 5 : 2) {
+                    Text(step.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.textPrimary)
+                        .lineLimit(isExpanded ? nil : 1).textSelection(.enabled)
+                    if !step.body.isEmpty {
+                        if isExpanded {
+                            PaperMarkdownView(
+                                text: step.body,
+                                style: .compact,
+                                foregroundOverride: Theme.textSecondary
+                            )
+                        } else if !canExpandQuiet && PaperMarkdownParser.containsMarkdownSyntax(step.body) {
+                            PaperMarkdownView(
+                                text: step.body,
+                                style: .compact,
+                                foregroundOverride: Theme.textTertiary
+                            )
                         } else {
-                            appModel.superagent.retryTask(view.id)
+                            Text(MarkdownPlainText.strip(step.body))
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.textTertiary)
+                                .lineLimit(1)
+                                .help(step.body)
                         }
-                    } label: {
-                        Label("重试", systemImage: "arrow.clockwise")
+                        if canExpandQuiet {
+                            Button {
+                                Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) { bodyExpanded.toggle() }
+                            } label: {
+                                Text(isExpanded ? "收起 ▴" : "展开完整内容 ▾")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isExpanded ? "收起内容" : "展开完整内容")
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("网络中断或执行卡住时，从当前进度重新唤醒执行")
-                    .accessibilityLabel("重试")
                 }
+                Spacer(minLength: 0)
+                HStack(spacing: 10) {
+                    if let id = step.ticket {
+                        Button("打开终端") { appModel.goToTicket(id) }.buttonStyle(BannerButtonStyle(kind: .text))
+                        Button("补充…") {
+                            toggleInlineReply(TicketFeedbackRequest(ticketID: id, kind: .add), requiresNeedsYou: false)
+                        }
+                        .buttonStyle(BannerButtonStyle(kind: .text))
+                    }
+                    if view.canRetry {
+                        Button {
+                            if let id = step.ticket {
+                                appModel.superagent.retry(id)
+                            } else {
+                                appModel.superagent.retryTask(view.id)
+                            }
+                        } label: {
+                            Label("重试", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("网络中断或执行卡住时，从当前进度重新唤醒执行")
+                        .accessibilityLabel("重试")
+                    }
+                }
+                .fixedSize()
             }
-            .fixedSize()
+            if let req = inlineReplyTarget {
+                inlineReplyBar(req, onDark: false)
+                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+            }
         }
         .padding(.vertical, 12)
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
+        .onExitCommand {
+            if inlineReplyTarget != nil { closeInlineReply() }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("现在：\(step.title)")
     }

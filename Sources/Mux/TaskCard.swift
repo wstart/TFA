@@ -16,6 +16,20 @@ enum TaskCardLayout {
     }
 }
 
+/// 任务卡主体分区顺序枚举：根据阶段动态重排，待评审/已完成/待回答阶段优先呈现交付总结、清单与 Diff。
+enum TaskCardSectionKind: String, Equatable, CaseIterable {
+    case summary, checklist, diff, originalRequest, graph
+}
+
+/// macOS 14 兼容的滚动偏移量 PreferenceKey：测量 `header` 底部相对 `ScrollView` 顶部的 Y 坐标。
+private struct BannerBottomYKey: PreferenceKey {
+    static var defaultValue: CGFloat = .greatestFiniteMagnitude
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct TaskCard: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -34,6 +48,10 @@ struct TaskCard: View {
     @State private var showDeps = false
     @State private var showRelatedKB = false
     @State private var showActivity = false
+    /// `NextStepBanner` 滚出视口顶部后显示 38pt 置顶微决策条。
+    @State private var showStickyBar = false
+    /// 用户手动展开/折叠原始需求卡片的覆盖状态（nil 表示沿用阶段默认策略）。
+    @State private var originalRequestExpandedOverride: Bool? = nil
     /// 清单区就地错误提示（勾选或加项失败时在清单底部直接显示，不滚去页顶）。
     @State private var checklistError: String?
     /// 乐观更新的勾选（`Item.id` → 勾了没）：先翻状态再调引擎，失败回滚（注意事项 F-18）。
@@ -41,6 +59,33 @@ struct TaskCard: View {
     @FocusState private var newItemFocused: Bool
     /// 整卡可聚焦，Esc 才有地方落（同设置页）。
     @FocusState private var cardFocused: Bool
+
+    static let stickyBarThresholdY: CGFloat = 8
+
+    static func isReviewOrCompletedFocus(_ view: TaskView) -> Bool {
+        view.task.stageKind == .review
+            || !view.task.isOpen
+            || view.needsYou.contains(.review)
+            || view.needsYou.contains(.answer)
+    }
+
+    static func sectionOrder(for view: TaskView) -> [TaskCardSectionKind] {
+        if isReviewOrCompletedFocus(view) {
+            return [.summary, .checklist, .diff, .originalRequest, .graph]
+        }
+        return [.checklist, .summary, .originalRequest, .diff, .graph]
+    }
+
+    static func shouldCollapseOriginalRequestByDefault(for view: TaskView) -> Bool {
+        guard isReviewOrCompletedFocus(view) else { return false }
+        guard !view.task.request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return view.tickets.contains { !$0.ticket.reportSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            || view.doneCount > 0
+    }
+
+    static func shouldShowStickyBar(bannerBottomY: CGFloat) -> Bool {
+        bannerBottomY < stickyBarThresholdY
+    }
 
     /// 还能改清单、分配：打开的和已完成的（跟进会重新打开，注意事项 C-10）；已取消 / 已放弃的不能。
     private var editable: Bool { view.task.status == .open || view.task.status == .done }
@@ -52,22 +97,85 @@ struct TaskCard: View {
 
     var body: some View {
         let sa = appModel.superagent
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                header
-                detailColumn
-                TaskSummaryCard(view: view)
-                checklistColumn
-                TaskExplorationGraphCard(view: view, editable: editable, assign: assign)
-                diffSection
-                footerSection
+        ScrollViewReader { proxy in
+            ZStack(alignment: .top) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("task-card-top")
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 20) {
+                            header
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: BannerBottomYKey.self,
+                                            value: geo.size.height > 1
+                                                ? geo.frame(in: .named("task-card-scroll")).maxY
+                                                : .greatestFiniteMagnitude
+                                        )
+                                    }
+                                )
+                            ForEach(Self.sectionOrder(for: view), id: \.self) { section in
+                                sectionView(section)
+                            }
+                            footerSection
+                        }
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: 920, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                }
+                .coordinateSpace(name: "task-card-scroll")
+                .onPreferenceChange(BannerBottomYKey.self) { maxY in
+                    let shouldShow = Self.shouldShowStickyBar(bannerBottomY: maxY)
+                    if shouldShow != showStickyBar {
+                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                            showStickyBar = shouldShow
+                        }
+                    }
+                }
+
+                if showStickyBar {
+                    TaskCardStickyStrip(
+                        view: view,
+                        assign: assign,
+                        scrollToTop: {
+                            Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                proxy.scrollTo("task-card-top", anchor: .top)
+                            }
+                        }
+                    )
+                    .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+                    .zIndex(10)
+                }
             }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 24)
-            .frame(maxWidth: 920, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .onAppear {
+                events = sa.taskEvents(view.id)
+                if let tid = appModel.worklistDiffTicketID, view.ticket(tid) != nil {
+                    DispatchQueue.main.async {
+                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                            proxy.scrollTo("task-diff-anchor", anchor: .top)
+                        }
+                    }
+                }
+            }
+            .onChange(of: view.id) { _, _ in
+                showStickyBar = false
+                originalRequestExpandedOverride = nil
+            }
+            .onChange(of: appModel.worklistDiffTicketID) { _, newValue in
+                guard let tid = newValue, view.ticket(tid) != nil else { return }
+                DispatchQueue.main.async {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        proxy.scrollTo("task-diff-anchor", anchor: .top)
+                    }
+                }
+            }
         }
-        .onAppear { events = sa.taskEvents(view.id) }
         .onChange(of: view) { _, new in
             events = sa.taskEvents(new.id)
             for (id, done) in pending where new.items.first(where: { $0.id == id }).map({ ($0.status == .done) == done }) ?? true {
@@ -135,6 +243,98 @@ struct TaskCard: View {
         .animation(Theme.Motion.value(Theme.Motion.panel, reduceMotion: reduceMotion), value: currentError != nil)
     }
 
+    enum SecondaryNeedTarget: Equatable {
+        case ticketFeedback(TicketFeedbackRequest)
+        case taskFeedback(TaskFeedbackRequest)
+        case taskDiff(taskID: Int64, ticketID: Int64)
+        case inspectTicket(Int64)
+        case openTask(Int64)
+        case assign
+    }
+
+    static func secondaryNeedTarget(for need: PersonAction, in view: TaskView) -> SecondaryNeedTarget {
+        switch need {
+        case .answer:
+            if let tid = view.ticket(needing: .answer)?.id {
+                return .ticketFeedback(.init(ticketID: tid, kind: .answer))
+            }
+            return .assign
+        case .blocked, .stalled:
+            if let tid = view.ticket(needing: need)?.id {
+                return .ticketFeedback(.init(ticketID: tid, kind: .add))
+            }
+            if need == .blocked,
+               let link = view.linked.values.first(where: { $0.state == .unassigned })?.link ?? view.handbacks.last {
+                return .openTask(link.toTaskID)
+            }
+            return .assign
+        case .review:
+            if let t = view.ticket(needing: .review) ?? TaskDiff.tickets(view).last {
+                if !t.ticket.branch.isEmpty {
+                    return .taskDiff(taskID: view.id, ticketID: t.id)
+                }
+                return .inspectTicket(t.id)
+            }
+            return .taskFeedback(.init(taskID: view.id))
+        case .failed, .delivery:
+            if let tid = view.ticket(needing: need)?.id {
+                return .inspectTicket(tid)
+            }
+            return .assign
+        }
+    }
+
+    static func nextNeedingTask(currentTaskID: Int64, tasksNeedingYou: [TaskView]) -> (nextID: Int64, otherCount: Int)? {
+        let otherNeeding = tasksNeedingYou.filter { $0.id != currentTaskID }
+        guard !otherNeeding.isEmpty else { return nil }
+        if let idx = tasksNeedingYou.firstIndex(where: { $0.id == currentTaskID }) {
+            let next = tasksNeedingYou[(idx + 1) % tasksNeedingYou.count]
+            if next.id != currentTaskID {
+                return (next.id, otherNeeding.count)
+            }
+        }
+        return (otherNeeding[0].id, otherNeeding.count)
+    }
+
+    private func performSecondaryNeed(_ need: PersonAction) {
+        switch Self.secondaryNeedTarget(for: need, in: view) {
+        case .ticketFeedback(let req):
+            appModel.ticketFeedback = req
+        case .taskFeedback(let req):
+            appModel.taskFeedback = req
+        case .taskDiff(let taskID, let ticketID):
+            if appModel.worklistDiffTicketID == ticketID, appModel.worklistTaskID == taskID {
+                appModel.worklistDiffTicketID = nil
+            }
+            appModel.showTaskDiff(task: taskID, ticket: ticketID)
+        case .inspectTicket(let tid):
+            appModel.inspectingTicket = .init(ticketID: tid)
+        case .openTask(let taskID):
+            appModel.openWorklist(task: taskID)
+        case .assign:
+            assign()
+        }
+    }
+
+    private func secondaryNeedChip(_ need: PersonAction) -> some View {
+        let labelText = view.ticket(needing: need).map { "\(need.label)（工单 #\($0.id)）" } ?? need.label
+        return Button {
+            performSecondaryNeed(need)
+        } label: {
+            Text(labelText)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+        }
+        .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+        .help("点击直接处理：\(labelText)")
+        .accessibilityLabel("待处理：\(labelText)")
+    }
+
     private var header: some View {
         let sa = appModel.superagent
         let rest = view.task.isOpen ? Array(view.needsYou.dropFirst()) : []
@@ -153,15 +353,25 @@ struct TaskCard: View {
             }
             NextStepBanner(view: view, assign: assign)
             if !rest.isEmpty || sa.actionEchoes[view.id] != nil {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     if !rest.isEmpty {
-                        Text("还有 \(rest.count) 件：" + rest.map { need in
-                            view.ticket(needing: need).map { "\(need.label)（工单 #\($0.id)）" } ?? need.label
-                        }.joined(separator: "、"))
+                        FlowLayout(spacing: 6) {
+                            Text("还有 \(rest.count) 件：")
+                                .font(.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                                .frame(height: 24)
+                            ForEach(Array(rest.enumerated()), id: \.offset) { _, need in
+                                secondaryNeedChip(need)
+                            }
+                        }
                     }
-                    if let echo = sa.actionEchoes[view.id] { Text(echo) }
+                    if let echo = sa.actionEchoes[view.id] {
+                        Text(echo)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                            .lineLimit(1)
+                    }
                 }
-                .font(.caption).foregroundStyle(Theme.textTertiary).lineLimit(1)
             }
         }
     }
@@ -169,17 +379,50 @@ struct TaskCard: View {
     // MARK: 标题 + 阶段步进
 
     private var titleRow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 16) {
+        let nextInfo = Self.nextNeedingTask(currentTaskID: view.id, tasksNeedingYou: appModel.superagent.tasksNeedingYou)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
                 titleText
                 Spacer(minLength: 0)
                 StageStepper(stages: view.task.stages, current: view.task.stageIndex)
+                if let nextInfo { nextNeedingButton(nextInfo) }
             }
             VStack(alignment: .leading, spacing: 8) {
                 titleText
-                StageStepper(stages: view.task.stages, current: view.task.stageIndex)
+                HStack(alignment: .center, spacing: 12) {
+                    StageStepper(stages: view.task.stages, current: view.task.stageIndex)
+                    Spacer(minLength: 0)
+                    if let nextInfo { nextNeedingButton(nextInfo) }
+                }
             }
         }
+    }
+
+    private func nextNeedingButton(_ nextInfo: (nextID: Int64, otherCount: Int)) -> some View {
+        Button {
+            appModel.openWorklist(task: nextInfo.nextID)
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Theme.Status.attention)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text("下一件 (\(nextInfo.otherCount))")
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(Theme.Status.attention)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(Theme.Status.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.Status.attention.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(PaperPressButtonStyle(hoverWash: false, cornerRadius: Theme.Radius.sm))
+        .help("跳转到下一件需要你的任务 (⌘])")
+        .accessibilityLabel("下一件需要你的任务，还有 \(nextInfo.otherCount) 件")
     }
 
     private var titleText: some View {
@@ -208,6 +451,7 @@ struct TaskCard: View {
         let diffable = TaskDiff.tickets(view)
         if let id = appModel.worklistDiffTicketID, view.ticket(id) != nil {
             TaskDiffSection(view: view, ticketID: id)
+                .id("task-diff-anchor")
         } else if let last = diffable.last {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.triangle.branch").font(.system(size: 12)).foregroundStyle(Theme.textTertiary)
@@ -222,35 +466,162 @@ struct TaskCard: View {
             .padding(.vertical, 10)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border, lineWidth: 1))
+            .id("task-diff-anchor")
         }
     }
 
-    // MARK: 原文与结果（有内容才渲染卡片）
+    // MARK: 阶段感知分区路由
+
+    @ViewBuilder
+    private func sectionView(_ section: TaskCardSectionKind) -> some View {
+        switch section {
+        case .summary:
+            TaskSummaryCard(view: view)
+        case .checklist:
+            checklistColumn
+        case .diff:
+            diffSection
+        case .originalRequest:
+            detailColumn
+        case .graph:
+            TaskExplorationGraphCard(
+                view: view,
+                editable: editable,
+                assign: assign,
+                smartDefaultCollapse: true
+            )
+        }
+    }
+
+    // MARK: 原文与结果（有内容才渲染卡片；评审/完成态默认收成单行静默纸面披露卡）
 
     @ViewBuilder private var detailColumn: some View {
         let t = view.task
         let trimmedReq = t.request.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTitle = t.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = trimmedReq != trimmedTitle ? trimmedReq : ""
-        let result = (t.status == .done && view.knowledge != nil) ? "" : t.resultSummary
+        let result = (t.status == .done && view.knowledge != nil) ? "" : t.resultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         let sections: [(label: String, text: String)] = [
             ("请求原文", request),
             (t.status == .done ? "结果" : "上一轮结果", result),
         ]
         let nonEmpty = sections.filter { !$0.text.isEmpty }
+        let canCollapse = !nonEmpty.isEmpty
+        let defaultCollapsed = Self.shouldCollapseOriginalRequestByDefault(for: view)
+        let isCollapsed = canCollapse && !(originalRequestExpandedOverride ?? !defaultCollapsed)
+
         if !nonEmpty.isEmpty || t.origin != nil {
-            VStack(alignment: .leading, spacing: 18) {
-                ForEach(Array(nonEmpty.enumerated()), id: \.element.label) { idx, section in
-                    if idx > 0 { Hairline() }
-                    VStack(alignment: .leading, spacing: 8) {
-                        SectionLabel(title: section.label)
-                        LongText(label: "", text: section.text)
+            if isCollapsed {
+                collapsedOriginalRequestCard(
+                    previewSource: nonEmpty.first?.text ?? trimmedReq,
+                    sectionCount: nonEmpty.count
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(Array(nonEmpty.enumerated()), id: \.element.label) { idx, section in
+                        if idx > 0 { Hairline() }
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .center, spacing: 8) {
+                                SectionLabel(title: section.label)
+                                Spacer(minLength: 8)
+                                if idx == 0 && canCollapse {
+                                    Button {
+                                        Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                                            originalRequestExpandedOverride = false
+                                        }
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text("收起")
+                                            Image(systemName: "chevron.up")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                        }
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(Theme.textTertiary)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 22)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 5))
+                                    .help("折叠原始需求与上下文")
+                                    .accessibilityLabel("收起原始需求与上下文")
+                                }
+                            }
+                            LongText(label: "", text: section.text)
+                        }
+                    }
+                    OrgSyncRow(view: view)
+                }
+                .saCard()
+                .transition(Theme.Motion.reveal(edge: .top, reduceMotion: reduceMotion))
+            }
+        }
+    }
+
+    private func collapsedOriginalRequestCard(previewSource: String, sectionCount: Int) -> some View {
+        let previewLine = MarkdownPlainText.strip(previewSource)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "doc.plaintext")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.textTertiary)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sectionCount > 1 ? "原始需求与上下文（\(sectionCount) 段）" : "原始需求与上下文")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                    if !previewLine.isEmpty {
+                        Text(previewLine)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                        originalRequestExpandedOverride = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("展开")
+                            .font(.system(size: 12, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                }
+                .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                .help("展开查看原始需求与历史结果全文")
+                .accessibilityLabel("展开原始需求与上下文")
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                Theme.Motion.run(Theme.Motion.panel, reduceMotion: reduceMotion) {
+                    originalRequestExpandedOverride = true
+                }
+            }
+
+            if view.task.origin != nil {
+                Hairline()
                 OrgSyncRow(view: view)
             }
-            .saCard()
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(Theme.border, lineWidth: 1))
     }
 
     /// 只有可点的才做 chip：退回来源、组织 T-128、依赖、关联经验、后续衍生任务。
@@ -574,6 +945,73 @@ struct TaskCard: View {
             if !report.isEmpty { return report }
         }
         return ""
+    }
+}
+
+// MARK: - 38pt 置顶微决策条（横幅滚出视口时浮现，零阴影纸面底 + 底部分割细线）
+
+struct TaskCardStickyStrip: View {
+    let view: TaskView
+    let assign: () -> Void
+    let scrollToTop: () -> Void
+
+    static let height: CGFloat = 38
+
+    var body: some View {
+        let tag = view.stateTag
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(view.task.label)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Theme.textTertiary)
+                        .fixedSize()
+                    Text(view.task.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(view.task.title)
+                    StateTag(text: tag.text, tint: tag.tint)
+                        .fixedSize()
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                HStack(alignment: .center, spacing: 6) {
+                    if view.task.isOpen && !view.needsYou.isEmpty {
+                        TaskNeedActions(view: view, assign: assign)
+                            .controlSize(.small)
+                    } else if view.task.isOpen && view.unassignedCount > 0 {
+                        Button("谁来做…", action: assign)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+
+                    Button(action: scrollToTop) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(PaperPressButtonStyle(hoverWash: true, cornerRadius: 6))
+                    .help("回到任务卡顶部")
+                    .accessibilityLabel("回到任务卡顶部")
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 24)
+            .frame(maxWidth: 920, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .frame(height: Self.height - 1)
+            Hairline()
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.height)
+        .background(Theme.surface)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("置顶决策条：\(view.task.label) \(view.task.title)，\(tag.text)")
     }
 }
 

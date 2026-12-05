@@ -24,6 +24,7 @@ import {
   fetchRouterLive,
   formatByteSize,
   formatRelativeTime,
+  retryTicket,
   type DirectReplyDTO,
   type InputAttachmentDTO,
   type InputRouteMode,
@@ -103,19 +104,34 @@ export function TasksView({
   const [liveActivityLine, setLiveActivityLine] = useState<string | null>(null);
   const [cancellingSay, setCancellingSay] = useState(false);
 
+  const [sayScopeOverride, setSayScopeOverride] = useState<string | null>(null);
+  const [referencedTaskIds, setReferencedTaskIds] = useState<number[]>([]);
+  const [autoDispatchBanner, setAutoDispatchBanner] = useState<{
+    taskId: number;
+    taskIds: number[];
+    message?: string;
+  } | null>(null);
+  const [undoingDispatch, setUndoingDispatch] = useState(false);
+
   const sayTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const lastSubmittedDraftRef = useRef<{
     text: string;
     attachments: InputAttachmentDTO[];
+    referencedTasks: number[];
   } | null>(null);
   const cancelledByUserRef = useRef(false);
-  const sayStateRef = useRef<{ text: string; attachments: InputAttachmentDTO[] }>({
+  const sayStateRef = useRef<{
+    text: string;
+    attachments: InputAttachmentDTO[];
+    referencedTasks: number[];
+  }>({
     text: '',
     attachments: [],
+    referencedTasks: [],
   });
-  sayStateRef.current = { text: sayText, attachments };
+  sayStateRef.current = { text: sayText, attachments, referencedTasks: referencedTaskIds };
 
   const [search, setSearch] = useState('');
   const [focusFilter, setFocusFilter] = useState<'needs_you' | 'active' | 'done'>('active');
@@ -123,6 +139,33 @@ export function TasksView({
   const [projectFilter, setProjectFilter] = useState('');
   const [timeFilter, setTimeFilter] = useState<'all' | 'today' | 'week'>('all');
   const [showDone, setShowDone] = useState(false);
+
+  useEffect(() => {
+    setSayScopeOverride(null);
+  }, [projectFilter]);
+
+  const workspaceChoices = useMemo(() => {
+    const list: string[] = [];
+    for (const ws of snapshot.workspaces) {
+      if (ws && !list.includes(ws)) list.push(ws);
+    }
+    for (const t of snapshot.tasks) {
+      if (t.scope && !list.includes(t.scope)) list.push(t.scope);
+    }
+    return list;
+  }, [snapshot.workspaces, snapshot.tasks]);
+
+  const defaultComposerScope = useMemo(() => {
+    if (!projectFilter) return '';
+    return (
+      workspaceChoices.find((ws) => (ws.split('/').filter(Boolean).pop() || ws) === projectFilter) ||
+      snapshot.tasks.find((t) => t.scope_short === projectFilter && t.scope)?.scope ||
+      ''
+    );
+  }, [projectFilter, workspaceChoices, snapshot.tasks]);
+
+  const effectiveSayScope =
+    sayScopeOverride !== null ? sayScopeOverride : defaultComposerScope;
 
   const [busyTaskId, setBusyTaskId] = useState<number | null>(null);
   const [inlinePrompt, setInlinePrompt] = useState<{
@@ -305,6 +348,7 @@ export function TasksView({
     ) {
       setSayText(draft.text);
       setAttachments(draft.attachments);
+      setReferencedTaskIds(draft.referencedTasks);
     }
     lastSubmittedDraftRef.current = null;
     try {
@@ -329,27 +373,59 @@ export function TasksView({
     if (!hasSayContent || routerSending || uploadingCount > 0) return;
     const submittedText = sayText;
     const submittedAttachments = attachments;
+    const submittedRefs = referencedTaskIds;
+
+    const validIds = new Set(snapshot.tasks.map((t) => t.id));
+    const mergedRefTasks: number[] = [];
+    for (const tid of submittedRefs) {
+      if (validIds.has(tid) && !mergedRefTasks.includes(tid)) {
+        mergedRefTasks.push(tid);
+      }
+    }
+    const mentionRe = /\bA-(\d+)\b/gi;
+    let match: RegExpExecArray | null = null;
+    while ((match = mentionRe.exec(submittedText)) !== null) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && validIds.has(parsed) && !mergedRefTasks.includes(parsed)) {
+        mergedRefTasks.push(parsed);
+      }
+    }
+
     cancelledByUserRef.current = false;
     lastSubmittedDraftRef.current = {
       text: submittedText,
       attachments: submittedAttachments,
+      referencedTasks: submittedRefs,
     };
     setSayText('');
     setAttachments([]);
+    setReferencedTaskIds([]);
     setSendingSay(true);
     setLiveSending(true);
     try {
       const res = await api.sendToRouter({
         text: submittedText,
+        scope: effectiveSayScope || undefined,
         auto_assign: autoAssignSplit,
         mode: routeMode,
         speed_profile: speedProfile,
+        referenced_tasks: mergedRefTasks.length > 0 ? mergedRefTasks : undefined,
         attachments: submittedAttachments.length > 0 ? submittedAttachments : undefined,
       });
       lastSubmittedDraftRef.current = null;
       if (res.direct_reply) {
         setDismissedReplyId(null);
         setLocalDirectReply(res.direct_reply);
+      }
+      const primaryCreatedId = res.task_id ?? res.task_ids?.[0] ?? null;
+      if (res.auto_assigned && primaryCreatedId) {
+        setAutoDispatchBanner({
+          taskId: primaryCreatedId,
+          taskIds: res.task_ids && res.task_ids.length > 0 ? res.task_ids : [primaryCreatedId],
+          message: res.message,
+        });
+      } else {
+        setAutoDispatchBanner(null);
       }
       onNotify(res.message || '已提交给主管处理');
       await onRefresh();
@@ -363,6 +439,7 @@ export function TasksView({
         ) {
           setSayText(draft.text);
           setAttachments(draft.attachments);
+          setReferencedTaskIds(draft.referencedTasks);
         }
         lastSubmittedDraftRef.current = null;
         onNotify(err instanceof Error ? err.message : '发送失败，请重试', true);
@@ -370,6 +447,43 @@ export function TasksView({
     } finally {
       setSendingSay(false);
       setLiveSending(false);
+    }
+  };
+
+  const handleUndoAutoDispatch = async () => {
+    if (!autoDispatchBanner || undoingDispatch) return;
+    const targetId = autoDispatchBanner.taskId;
+    setUndoingDispatch(true);
+    try {
+      const currentTask =
+        snapshot.tasks.find((t) => t.id === targetId) ??
+        (await api.taskDetail(targetId)).task;
+      const openItems = currentTask.items.filter((it) => it.status !== 'done');
+      if (openItems.length > 0) {
+        const unassignedAllocations = openItems.map((it) => ({
+          ord: it.ord,
+          assignee: '',
+        }));
+        await api.assignTask(targetId, unassignedAllocations);
+      }
+      await onRefresh();
+      const refreshed = await api.taskDetail(targetId).catch(() => null);
+      setAutoDispatchBanner(null);
+      onOpenAssign(
+        refreshed?.task ?? {
+          ...currentTask,
+          items: currentTask.items.map((it) =>
+            it.status !== 'done'
+              ? { ...it, assignee: '', assignee_label: '未定', ticket_id: null }
+              : it,
+          ),
+        },
+      );
+      onNotify(`已撤回 A-${targetId} 的自动派单，请重新指定执行人`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '撤回改派失败，请重试', true);
+    } finally {
+      setUndoingDispatch(false);
     }
   };
 
@@ -574,6 +688,9 @@ export function TasksView({
 
   const renderTaskRow = (t: TaskDTO) => {
     const need = t.needs_you[0] ?? null;
+    const needTicket = need?.ticket_id
+      ? t.tickets.find((tk) => tk.id === need.ticket_id) ?? null
+      : null;
     const pct = t.total_count > 0 ? Math.round((t.done_count * 100) / t.total_count) : 0;
     const isRowBusy = busyTaskId === t.id;
     const isPromptOpen = inlinePrompt?.taskId === t.id;
@@ -583,7 +700,7 @@ export function TasksView({
         key={t.id}
         className={`wb-task-row${
           t.section === 'needs_you'
-            ? need?.kind === 'failed'
+            ? need?.kind === 'failed' || need?.kind === 'delivery'
               ? ' is-failed'
               : ' is-needs'
             : t.section === 'done'
@@ -669,25 +786,149 @@ export function TasksView({
                     {need.kind === 'answer' ? '回答…' : '补充…'}
                   </button>
                 ) : need.kind === 'failed' ? (
-                  <button
-                    type="button"
-                    className="wb-btn primary small"
-                    disabled={isRowBusy}
-                    onClick={async () => {
-                      setBusyTaskId(t.id);
-                      try {
-                        await api.retryTask(t.id);
-                        onNotify(`已重试 ${t.label}`);
-                        await onRefresh();
-                      } catch (err) {
-                        onNotify(err instanceof Error ? err.message : '重试失败', true);
-                      } finally {
-                        setBusyTaskId(null);
-                      }
-                    }}
-                  >
-                    重试
-                  </button>
+                  <>
+                    {needTicket?.session ? (
+                      <button
+                        type="button"
+                        className="wb-btn small"
+                        onClick={() => onOpenTerminal(`ticket:${needTicket.id}`)}
+                      >
+                        看终端
+                      </button>
+                    ) : null}
+                    {need.ticket_id ? (
+                      <button
+                        type="button"
+                        className="wb-btn small"
+                        onClick={() => {
+                          setInlinePrompt({ taskId: t.id, kind: 'feedback', ticketId: need.ticket_id });
+                          setPromptText('');
+                        }}
+                      >
+                        补充…
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="wb-btn primary small"
+                      disabled={isRowBusy}
+                      onClick={async () => {
+                        setBusyTaskId(t.id);
+                        try {
+                          if (need.ticket_id) {
+                            await retryTicket(need.ticket_id);
+                          } else {
+                            await api.retryTask(t.id);
+                          }
+                          onNotify(`已重试 ${t.label}`);
+                          await onRefresh();
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : '重试失败', true);
+                        } finally {
+                          setBusyTaskId(null);
+                        }
+                      }}
+                    >
+                      重试
+                    </button>
+                  </>
+                ) : need.kind === 'delivery' || need.kind === 'stalled' ? (
+                  <>
+                    {needTicket?.session ? (
+                      <button
+                        type="button"
+                        className="wb-btn small"
+                        onClick={() => onOpenTerminal(`ticket:${needTicket.id}`)}
+                      >
+                        看终端
+                      </button>
+                    ) : null}
+                    {need.kind === 'delivery' ? (
+                      <>
+                        {need.ticket_id ? (
+                          <button
+                            type="button"
+                            className="wb-btn small"
+                            onClick={() => {
+                              setInlinePrompt({
+                                taskId: t.id,
+                                kind: 'feedback',
+                                ticketId: need.ticket_id,
+                              });
+                              setPromptText('');
+                            }}
+                          >
+                            补充…
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="wb-btn primary small"
+                          disabled={isRowBusy}
+                          onClick={async () => {
+                            setBusyTaskId(t.id);
+                            try {
+                              if (need.ticket_id) {
+                                await retryTicket(need.ticket_id);
+                              } else {
+                                await api.retryTask(t.id);
+                              }
+                              onNotify(`已重试 ${t.label}`);
+                              await onRefresh();
+                            } catch (err) {
+                              onNotify(err instanceof Error ? err.message : '重试失败', true);
+                            } finally {
+                              setBusyTaskId(null);
+                            }
+                          }}
+                        >
+                          重试
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="wb-btn small"
+                          disabled={isRowBusy}
+                          onClick={async () => {
+                            setBusyTaskId(t.id);
+                            try {
+                              if (need.ticket_id) {
+                                await retryTicket(need.ticket_id);
+                              } else {
+                                await api.retryTask(t.id);
+                              }
+                              onNotify(`已重试 ${t.label}`);
+                              await onRefresh();
+                            } catch (err) {
+                              onNotify(err instanceof Error ? err.message : '重试失败', true);
+                            } finally {
+                              setBusyTaskId(null);
+                            }
+                          }}
+                        >
+                          重试
+                        </button>
+                        {need.ticket_id ? (
+                          <button
+                            type="button"
+                            className="wb-btn primary small"
+                            onClick={() => {
+                              setInlinePrompt({
+                                taskId: t.id,
+                                kind: 'feedback',
+                                ticketId: need.ticket_id,
+                              });
+                              setPromptText('');
+                            }}
+                          >
+                            补充…
+                          </button>
+                        ) : null}
+                      </>
+                    )}
+                  </>
                 ) : null}
               </>
             ) : null}
@@ -804,6 +1045,27 @@ export function TasksView({
           </div>
 
           <div className="wb-say-controls">
+            {workspaceChoices.length > 0 ? (
+              <select
+                className="wb-route-mode-select"
+                value={effectiveSayScope}
+                onChange={(e) => setSayScopeOverride(e.target.value)}
+                aria-label="选择目标项目"
+                disabled={routerSending}
+                title={effectiveSayScope ? `目标项目目录：${effectiveSayScope}` : '默认自动识别项目目录'}
+              >
+                <option value="">@项目 · 自动</option>
+                {workspaceChoices.map((ws) => {
+                  const short = ws.split('/').filter(Boolean).pop() || ws;
+                  return (
+                    <option key={ws} value={ws}>
+                      @{short}
+                    </option>
+                  );
+                })}
+              </select>
+            ) : null}
+
             <button
               type="button"
               role="switch"
@@ -864,8 +1126,29 @@ export function TasksView({
           />
         </div>
 
-        {attachments.length > 0 || uploadingCount > 0 ? (
-          <div className="wb-say-attachments" aria-label="已添加的附件">
+        {attachments.length > 0 || uploadingCount > 0 || referencedTaskIds.length > 0 ? (
+          <div className="wb-say-attachments" aria-label="已添加的附件与关联任务">
+            {referencedTaskIds.map((tid) => {
+              const refTask = snapshot.tasks.find((x) => x.id === tid);
+              const label = refTask ? `${refTask.label} ${refTask.title}` : `A-${tid}`;
+              return (
+                <span key={`ref-task-${tid}`} className="wb-att-pill" title={label}>
+                  <span className="mono small">#{refTask?.label ?? `A-${tid}`}</span>
+                  {refTask?.title ? <span className="wb-att-name">{refTask.title}</span> : null}
+                  <button
+                    type="button"
+                    className="wb-att-remove"
+                    onClick={() =>
+                      setReferencedTaskIds((prev) => prev.filter((id) => id !== tid))
+                    }
+                    aria-label={`移除关联任务 A-${tid}`}
+                    disabled={routerSending}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              );
+            })}
             {attachments.map((att) => {
               const sizeLabel = formatByteSize(att.byte_count);
               return (
@@ -915,6 +1198,29 @@ export function TasksView({
             >
               📎 附件
             </button>
+            {snapshot.tasks.length > 0 ? (
+              <select
+                className="wb-route-mode-select"
+                value=""
+                disabled={routerSending}
+                aria-label="关联现有任务"
+                onChange={(e) => {
+                  const picked = Number(e.target.value);
+                  if (Number.isInteger(picked) && picked > 0) {
+                    setReferencedTaskIds((prev) =>
+                      prev.includes(picked) ? prev : [...prev, picked],
+                    );
+                  }
+                }}
+              >
+                <option value="">#关联任务…</option>
+                {snapshot.tasks.slice(0, 30).map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label} · {t.title.slice(0, 28)}
+                  </option>
+                ))}
+              </select>
+            ) : null}
             <span className="wb-say-hint wb-muted small">
               Enter 发送 · Shift+Enter 换行 · 支持粘贴截图与拖拽文件
             </span>
@@ -951,6 +1257,50 @@ export function TasksView({
           </div>
         </div>
       </form>
+
+      {/* 自动拆单派发即时回显横幅：一键查看任务或撤回改派 */}
+      {autoDispatchBanner ? (
+        <div className="wb-banner" role="status">
+          <span>
+            <strong>已自动派单 A-{autoDispatchBanner.taskId}</strong>
+            {(() => {
+              const matched = snapshot.tasks.find((t) => t.id === autoDispatchBanner.taskId);
+              if (matched?.title) return ` · ${matched.title}`;
+              if (autoDispatchBanner.message) return ` · ${autoDispatchBanner.message}`;
+              return '';
+            })()}
+          </span>
+          <div className="wb-chip-row">
+            <button
+              type="button"
+              className="wb-btn small"
+              onClick={() => {
+                const id = autoDispatchBanner.taskId;
+                setAutoDispatchBanner(null);
+                onSelectTask(id);
+              }}
+            >
+              查看任务
+            </button>
+            <button
+              type="button"
+              className="wb-btn primary small"
+              disabled={undoingDispatch}
+              onClick={() => void handleUndoAutoDispatch()}
+            >
+              {undoingDispatch ? '撤回中…' : '撤回改派'}
+            </button>
+            <button
+              type="button"
+              className="wb-btn quiet small"
+              onClick={() => setAutoDispatchBanner(null)}
+              aria-label="关闭提示"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* 原位渲染：主管速答卡（支持实时流式与暖纸风） */}
       {activeDirectReply ? (

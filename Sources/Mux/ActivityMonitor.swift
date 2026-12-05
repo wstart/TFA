@@ -16,6 +16,7 @@ import TmuxKit
 final class TerminalActivityMonitor {
     // Published state changes ONLY when its value changes: every sidebar row reads it, so a tick that
     // reassigned it unconditionally re-rendered the whole list every 1.5 s even when nothing moved.
+    private(set) var liveSessions: Set<String> = []      // all live local tmux sessions from latest poll
     private(set) var working: Set<String> = []           // sessions that produced output within `activeWithin`
     private(set) var lastLine: [String: String] = [:]    // session name → latest non-empty line
     static let activeWithin = 5                           // "working" = produced output within this many seconds
@@ -59,8 +60,24 @@ final class TerminalActivityMonitor {
         var cacheNext: [String: (epoch: Int, line: String)] = [:]
         for (name, line) in snap.lines { if let t = snap.act[name] { cacheNext[name] = (t, line) } }
         self.lineCache = cacheNext
+        let nextLive = Set(snap.act.keys)
+        if nextLive != liveSessions { liveSessions = nextLive }
         if workingNames != working { working = workingNames }
         if filteredLines != lastLine { lastLine = filteredLines }
+    }
+
+    func seedLiveSessions(_ names: Set<String>) {
+        if names != liveSessions { liveSessions = names }
+    }
+
+    func noteSessionAlive(_ name: String) {
+        guard !name.isEmpty, !liveSessions.contains(name) else { return }
+        liveSessions.insert(name)
+    }
+
+    func noteSessionEnded(_ name: String) {
+        guard liveSessions.contains(name) else { return }
+        liveSessions.remove(name)
     }
 
     /// True when this (local) session produced output within the last `activeWithin` seconds.

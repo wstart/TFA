@@ -44,6 +44,8 @@ extension AppModel {
     /// 新的执行 / 主管终端：作为休眠行加入侧栏（选中时才 attach），执行终端放进「工单」分组，
     /// 常驻角色的终端放进「角色」分组。若同名旧连接已断开或报错，则先清理再重建，绝不复用死连接。
     func adoptSuperagentSession(_ name: String, isRouter: Bool) {
+        activity.noteSessionAlive(name)
+        superagent.noteSessionAlive(name)
         let conn: ConnectionSession
         if let existing = localConnection(named: name) {
             if existing.isEnded || existing.connectError != nil {
@@ -179,17 +181,50 @@ extension AppModel {
         superagent.terminalEvent(session: name, title: conn.title, what: what, repo: repo)
     }
 
-    /// 判断某个本地 tmux 会话此刻是否真实在线（避免对已结束关闭的工单会话做 `attachOnly` 导致报错「打不开」）。
+    /// 后台异步刷新本地存活 tmux 会话集合（供抽屉、归档面板、新建会话弹窗挂载时无阻塞校准）。
+    @discardableResult
+    func refreshLiveLocalSessions() async -> Set<String> {
+        let live = await Task.detached(priority: .userInitiated) {
+            Set(TmuxServer.listLocalSessions())
+        }.value
+        activity.seedLiveSessions(live)
+        superagent.seedLiveLocalSessions(live)
+        return live
+    }
+
+    /// 判断某个本地 tmux 会话此刻是否在线（100% O(1) 纯内存读取，绝不在 SwiftUI `View.body` / 主线程布局内 fork 子进程）。
     func hasLiveLocalTmuxSession(_ sessionName: String) -> Bool {
-        guard !sessionName.isEmpty else { return false }
-        if let conn = localConnection(named: sessionName), conn.state.connected { return true }
-        return TmuxServer.listLocalSessions().contains(sessionName)
+        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let conn = localConnection(named: trimmed) {
+            if conn.state.connected { return true }
+            if conn.isEnded { return false }
+        }
+        if activity.liveSessions.contains(trimmed) || superagent.liveLocalSessions.contains(trimmed) {
+            return true
+        }
+        if superagent.routerSession == trimmed || superagent.agentSessions.contains(trimmed) {
+            return true
+        }
+        return false
     }
 
     /// 原位打开底部终端窥视抽屉（不离开「我的工作」或当前任务卡）。
     func peekTerminal(sessionName: String) {
         let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, hasLiveLocalTmuxSession(trimmed) else { return }
+        guard !trimmed.isEmpty else { return }
+        if hasLiveLocalTmuxSession(trimmed) {
+            openPeekTerminalConfirmed(trimmed)
+            return
+        }
+        Task { @MainActor in
+            let live = await self.refreshLiveLocalSessions()
+            guard live.contains(trimmed) else { return }
+            self.openPeekTerminalConfirmed(trimmed)
+        }
+    }
+
+    private func openPeekTerminalConfirmed(_ trimmed: String) {
         let isRouter = Self.isRouterSessionName(trimmed)
         if isRouter && isEmbeddedRouterVisible { return }
         if localConnection(named: trimmed) == nil {
@@ -215,7 +250,19 @@ extension AppModel {
     /// 显式全屏切入某个本地 tmux 会话的终端视图（仅在用户主动点「全屏打开终端」时调用）。
     func activateSessionFullScreen(_ sessionName: String) {
         let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, hasLiveLocalTmuxSession(trimmed) else { return }
+        guard !trimmed.isEmpty else { return }
+        if hasLiveLocalTmuxSession(trimmed) {
+            openSessionFullScreenConfirmed(trimmed)
+            return
+        }
+        Task { @MainActor in
+            let live = await self.refreshLiveLocalSessions()
+            guard live.contains(trimmed) else { return }
+            self.openSessionFullScreenConfirmed(trimmed)
+        }
+    }
+
+    private func openSessionFullScreenConfirmed(_ trimmed: String) {
         peekingSessionName = nil
         let isRouter = Self.isRouterSessionName(trimmed)
         if localConnection(named: trimmed) == nil {
@@ -232,22 +279,35 @@ extension AppModel {
     func goToTicket(_ id: Int64, forceTerminal: Bool = false) {
         let resolved = superagent.views.first(where: { $0.id == id }) ?? (try? superagent.engine?.view(id))
         guard let v = resolved else { return }
-        let session = v.ticket.session
-        let sessionAlive = hasLiveLocalTmuxSession(session)
-
         if !forceTerminal {
             inspectingTicket = TicketArchiveRequest(ticketID: id)
             return
         }
 
-        guard !session.isEmpty, sessionAlive else {
+        let session = v.ticket.session.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !session.isEmpty else {
             inspectingTicket = TicketArchiveRequest(ticketID: id)
             return
         }
-        if worklistSelected {
-            peekTerminal(sessionName: session)
-        } else {
-            activateSessionFullScreen(session)
+        if hasLiveLocalTmuxSession(session) {
+            if worklistSelected {
+                openPeekTerminalConfirmed(session)
+            } else {
+                openSessionFullScreenConfirmed(session)
+            }
+            return
+        }
+        Task { @MainActor in
+            let live = await self.refreshLiveLocalSessions()
+            guard live.contains(session) else {
+                self.inspectingTicket = TicketArchiveRequest(ticketID: id)
+                return
+            }
+            if self.worklistSelected {
+                self.openPeekTerminalConfirmed(session)
+            } else {
+                self.openSessionFullScreenConfirmed(session)
+            }
         }
     }
 }

@@ -43,9 +43,70 @@ enum PaperMarkdownBlock: Equatable, Sendable {
     case thematicBreak
 }
 
-/// 面向 TFA 纸面工作台的轻量 GFM 块级解析器。
+/// 面向 TFA 纸面工作台的轻量 GFM 块级解析器（内置 64 条有界 LRU 记忆化缓存，避免滚动与重绘逐帧重复解析）。
 enum PaperMarkdownParser {
+    static let maxCacheEntries = 64
+    private static let cacheLock = NSLock()
+    private static var parseCache: [String: [PaperMarkdownBlock]] = [:]
+    private static var parseCacheOrder: [String] = []
+    private static var _cacheHitCount: Int = 0
+    private static var _cacheMissCount: Int = 0
+
+    static var cacheHitCount: Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return _cacheHitCount
+    }
+
+    static var cacheMissCount: Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return _cacheMissCount
+    }
+
+    static func clearCache() {
+        cacheLock.lock()
+        parseCache.removeAll(keepingCapacity: false)
+        parseCacheOrder.removeAll(keepingCapacity: false)
+        _cacheHitCount = 0
+        _cacheMissCount = 0
+        cacheLock.unlock()
+    }
+
     static func parse(_ raw: String) -> [PaperMarkdownBlock] {
+        guard !raw.isEmpty else { return [] }
+
+        cacheLock.lock()
+        if let cached = parseCache[raw] {
+            _cacheHitCount &+= 1
+            if parseCacheOrder.last != raw, let idx = parseCacheOrder.firstIndex(of: raw) {
+                parseCacheOrder.remove(at: idx)
+                parseCacheOrder.append(raw)
+            }
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let blocks = parseUncached(raw)
+
+        cacheLock.lock()
+        _cacheMissCount &+= 1
+        if parseCache[raw] == nil, parseCacheOrder.count >= maxCacheEntries, let oldest = parseCacheOrder.first {
+            parseCacheOrder.removeFirst()
+            parseCache.removeValue(forKey: oldest)
+        }
+        parseCache[raw] = blocks
+        if let idx = parseCacheOrder.firstIndex(of: raw) {
+            parseCacheOrder.remove(at: idx)
+        }
+        parseCacheOrder.append(raw)
+        cacheLock.unlock()
+
+        return blocks
+    }
+
+    private static func parseUncached(_ raw: String) -> [PaperMarkdownBlock] {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -99,7 +160,7 @@ enum PaperMarkdownParser {
                     quoteLines.append(stripBlockquotePrefix(lines[i]))
                     i += 1
                 }
-                let inner = parse(quoteLines.joined(separator: "\n"))
+                let inner = parseUncached(quoteLines.joined(separator: "\n"))
                 blocks.append(.blockquote(inner.isEmpty ? [.paragraph(quoteLines.joined(separator: "\n"))] : inner))
                 continue
             }
@@ -717,15 +778,163 @@ private func matchHTMLBreakTag(_ chars: [Character], at start: Int) -> Int? {
     return idx + 1
 }
 
+/// 线程安全的本地文件路径存在性探测缓存（上限 512 条，TTL 10 秒），并在主线程主动跳过 `/Volumes/` 与 `/Network/` 挂载点以避免 SMB/NFS 卡死 UI。
+enum LocalPathProbeCache {
+    static let maxEntries = 512
+    static let ttlSeconds: TimeInterval = 10.0
+
+    private struct Entry {
+        let exists: Bool
+        let url: URL?
+        let expiresAt: TimeInterval
+    }
+
+    private static let lock = NSLock()
+    private static var entries: [String: Entry] = [:]
+    private static var order: [String] = []
+    private static var _hitCount: Int = 0
+    private static var _missCount: Int = 0
+    private static var _probeCount: Int = 0
+    private static var _skippedMountCount: Int = 0
+
+    static var hitCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _hitCount
+    }
+
+    static var missCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _missCount
+    }
+
+    static var probeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _probeCount
+    }
+
+    static var skippedMountCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _skippedMountCount
+    }
+
+    static func clearCache() {
+        lock.lock()
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        _hitCount = 0
+        _missCount = 0
+        _probeCount = 0
+        _skippedMountCount = 0
+        lock.unlock()
+    }
+
+    static func isNetworkMountPath(_ path: String) -> Bool {
+        path.hasPrefix("/Volumes/") || path == "/Volumes" || path.hasPrefix("/Network/") || path == "/Network"
+    }
+
+    static func existingFileURL(
+        for rawCode: String,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> URL? {
+        let trimmed = rawCode.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\0") else { return nil }
+
+        // 主线程严禁同步探测网络挂载点（防止 SMB/NFS 断连导致 UI 假死）
+        if Thread.isMainThread && isNetworkMountPath(trimmed) {
+            lock.lock()
+            _skippedMountCount &+= 1
+            lock.unlock()
+            return nil
+        }
+
+        let allowedPrefixes = [
+            "/Users/",
+            "/Volumes/",
+            "/Network/",
+            "/tmp/",
+            "/private/tmp/",
+            "/var/folders/",
+            "/private/var/folders/",
+            "~/",
+        ]
+        guard allowedPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return nil }
+
+        let expanded: String
+        if trimmed.hasPrefix("~/") {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            expanded = home + String(trimmed.dropFirst(1))
+        } else {
+            expanded = (trimmed as NSString).expandingTildeInPath
+        }
+
+        if Thread.isMainThread && isNetworkMountPath(expanded) {
+            lock.lock()
+            _skippedMountCount &+= 1
+            lock.unlock()
+            return nil
+        }
+
+        lock.lock()
+        if let cached = entries[expanded] {
+            if now < cached.expiresAt {
+                _hitCount &+= 1
+                if order.last != expanded, let idx = order.firstIndex(of: expanded) {
+                    order.remove(at: idx)
+                    order.append(expanded)
+                }
+                lock.unlock()
+                return cached.exists ? cached.url : nil
+            } else {
+                entries.removeValue(forKey: expanded)
+                if let idx = order.firstIndex(of: expanded) {
+                    order.remove(at: idx)
+                }
+            }
+        }
+        lock.unlock()
+
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir)
+        let resolvedURL = exists ? URL(fileURLWithPath: expanded, isDirectory: isDir.boolValue) : nil
+
+        lock.lock()
+        _probeCount &+= 1
+        _missCount &+= 1
+        if entries[expanded] == nil, order.count >= maxEntries {
+            // 优先清理已过期项；若均未过期则淘汰最早写入项
+            var evicted = false
+            for idx in order.indices {
+                let candidateKey = order[idx]
+                if let entry = entries[candidateKey], now >= entry.expiresAt {
+                    order.remove(at: idx)
+                    entries.removeValue(forKey: candidateKey)
+                    evicted = true
+                    break
+                }
+            }
+            if !evicted, let oldest = order.first {
+                order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+        entries[expanded] = Entry(exists: exists, url: resolvedURL, expiresAt: now + ttlSeconds)
+        if let idx = order.firstIndex(of: expanded) {
+            order.remove(at: idx)
+        }
+        order.append(expanded)
+        lock.unlock()
+
+        return resolvedURL
+    }
+}
+
 /// 若行内代码内容是本机真实存在的绝对路径或 `~/...` 路径，返回对应的本地 `file://` URL 以支持一键打开。
 private func existingLocalFileURL(for rawCode: String) -> URL? {
-    let trimmed = rawCode.trimmingCharacters(in: .whitespaces)
-    guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\0") else { return nil }
-    let allowedPrefixes = ["/Users/", "/Volumes/", "/tmp/", "/private/tmp/", "~/"]
-    guard allowedPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return nil }
-    let expanded = (trimmed as NSString).expandingTildeInPath
-    guard FileManager.default.fileExists(atPath: expanded) else { return nil }
-    return URL(fileURLWithPath: expanded)
+    LocalPathProbeCache.existingFileURL(for: rawCode)
 }
 
 /// 为本机真实存在的路径生成易读展示文案：表格内长路径缩略为 `文件名 ↗`，正文里将 `/Users/<me>` 折叠为 `~`。
